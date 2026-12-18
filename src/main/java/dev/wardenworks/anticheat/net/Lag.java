@@ -22,6 +22,8 @@ public final class Lag {
 	private int sent, confirmed;
 	private final ArrayDeque<long[]> pending = new ArrayDeque<>();
 	private boolean dirty;
+	/** A late stamp was handed out: ping at the end of the next tick too (see {@link #stampLate()}). */
+	private boolean pingNextTick;
 	private long lastPingNanos;
 	/** Smoothed round trip time in ms, from our own pings. */
 	private double rttMs = -1;
@@ -41,6 +43,17 @@ public final class Lag {
 		if (h == null || h.draining()) return sent;
 		h.waitForNetwork();
 		return Math.max(sent, h.pingsOut());
+	}
+
+	/**
+	 * Stamp for a packet another plugin holds back until its next tick (Anti-ESP does that with block and chunk
+	 * packets). It goes out after the ping at the end of this tick, so only the ping after that one counts, and that
+	 * one gets sent at the end of the next tick.
+	 */
+	public int stampLate() {
+		int s = stamp();
+		pingNextTick = true;
+		return s + 1;
 	}
 
 	/** Has the client surely got the change with this stamp? */
@@ -79,7 +92,10 @@ public final class Lag {
 
 	/** End of a server tick: ping if something changed, and at least once a second. */
 	public void endServerTick() {
+		boolean again = pingNextTick;
+		pingNextTick = false;
 		if (dirty || System.nanoTime() - lastPingNanos > 1_000_000_000L) pingNow();
+		if (again) dirty = true;
 	}
 
 	/**

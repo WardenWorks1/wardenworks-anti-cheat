@@ -61,7 +61,33 @@ public final class ClientWorld {
 		if (!unsent.isEmpty()) unsent.remove(k);
 		// grass turning to dirt and the like: the client stands and walks on it the same either way
 		if (state == ac.player().level().getBlockState(pos) && dev.wardenworks.anticheat.core.AntiCheat.harmlessChange(ac.player().level(), k)) return;
-		pending.put(k, ac.lag.stamp());
+		pending.put(k, stamp());
+	}
+
+	/**
+	 * Stamp for a block, chunk or "changes confirmed" packet we just saw go out. Anti-ESP's Paper plugin takes those
+	 * after us and holds them until its next tick, so the client gets them after our next ping. Without the late
+	 * stamp, a broken block counted as gone on the client while it still had it, and clicking it flagged Air Place.
+	 */
+	private int stamp() {
+		return antiEspHolds() ? ac.lag.stampLate() : ac.lag.stamp();
+	}
+
+	private static boolean antiEspHolds;
+	private static long antiEspCheckedAt = Long.MIN_VALUE;
+
+	/** Is Anti-ESP's Paper plugin on? Looked up once a second. */
+	private static boolean antiEspHolds() {
+		long now = dev.wardenworks.anticheat.core.AntiCheat.serverTicks;
+		if (now < antiEspCheckedAt || now - antiEspCheckedAt >= 20) {
+			antiEspCheckedAt = now;
+			try {
+				antiEspHolds = org.bukkit.Bukkit.getPluginManager().isPluginEnabled("WardenWorksAntiESP");
+			} catch (Throwable t) {
+				antiEspHolds = false;
+			}
+		}
+		return antiEspHolds;
 	}
 
 	/** Changed on the server, not sent yet. */
@@ -71,7 +97,7 @@ public final class ClientWorld {
 
 	public void chunk(int x, int z) {
 		long k = ChunkPos.asLong(x, z);
-		chunkSent.put(k, ac.lag.stamp());
+		chunkSent.put(k, stamp());
 		chunks.remove(k);
 		forgetSent.remove(k);
 		maybeKept.remove(k);
@@ -81,7 +107,7 @@ public final class ClientWorld {
 		long k = ChunkPos.asLong(x, z);
 		chunkSent.remove(k);
 		chunks.remove(k);
-		forgetSent.put(k, ac.lag.stamp());
+		forgetSent.put(k, stamp());
 	}
 
 	/**
@@ -108,7 +134,7 @@ public final class ClientWorld {
 
 	public void ack(int sequence) {
 		ackSequence = Math.max(ackSequence, sequence);
-		ackStamp = ac.lag.stamp();
+		ackStamp = stamp();
 	}
 
 	/** The client changed blocks around here itself, with this sequence number. */
