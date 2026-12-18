@@ -1,0 +1,584 @@
+package dev.wardenworks.anticheat.checks;
+
+import dev.wardenworks.anticheat.core.AcPlayer;
+import dev.wardenworks.anticheat.core.Check;
+import java.util.ArrayList;
+import java.util.Locale;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
+import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
+import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Pose;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraft.world.phys.shapes.VoxelShape;
+
+/**
+ * Placing and breaking. Reach, wrong face, airplace, nuker and fast break are known when the packet arrives and get
+ * cancelled (the client gets the real blocks back). Whether the look ray really hits the block needs this tick's
+ * rotation, so it's only known after the click went through. Then every break and click gets refused until
+ * Combat.LOCK_TICKS pass without another bad one, and they still get checked in the meantime.
+ */
+public final class Blocks {
+	/** A click to check against the tick's rotation, with the walls that stood between the eyes and the block then. */
+	private record Aimed(BlockPos pos, Vec3 at, boolean exact, Vec3[] eyes, double range, String what, java.util.List<AABB> walls, boolean walled) {
+	}
+
+	/** A block that breaks the moment it's started, held until this tick's rotation shows it was looked at. */
+	private record Pending(BlockPos pos, Direction face, int seq, Aimed aim) {
+	}
+
+	private final AcPlayer ac;
+	private final ArrayList<Aimed> aimed = new ArrayList<>(2);
+	private @org.jetbrains.annotations.Nullable Pending pending;
+
+	/** The block being broken (survival), when it started (client tick), and the fastest break speed seen. */
+	private BlockPos digPos;
+	private long digStart;
+	private float digRate;
+	/** Breaking and clicking blocks is refused until this client tick. */
+	private long lockUntil;
+	/** The block the client last started breaking and hasn't finished or stopped. */
+	private BlockPos startPos;
+	/**
+	 * Spots the client may still remember breaking (MultiPlayerGameMode.destroyBlockPos), newest first, and the client
+	 * tick it counts up from 0 there. It keeps that spot after stopping or finishing, and when it points at it again
+	 * (it fell into its own hole, gravel dropped in) it finishes it without a new start, once it dug it again.
+	 */
+	private final BlockPos[] memPos = new BlockPos[2];
+	private final long[] memFrom = new long[2];
+
+	public Blocks(AcPlayer ac) {
+		this.ac = ac;
+	}
+
+	/** Returns true to drop the packet. */
+	public boolean action(ServerboundPlayerActionPacket p) {
+		switch (p.getAction()) {
+			case START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, ABORT_DESTROY_BLOCK -> ac.movement.restoreGround();
+			default -> {
+			}
+		}
+		boolean drop = actionChecks(p);
+		// the client changes these blocks itself; marked after the checks, so they don't skip this very click
+		if (p.getAction() == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK
+				|| p.getAction() == ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK) {
+			ac.world.predicting(p.getPos(), p.getSequence(), 1);
+		}
+		return drop;
+	}
+
+	private boolean actionChecks(ServerboundPlayerActionPacket p) {
+		BlockPos pos = p.getPos();
+		AcPlayer.Group g = ac.group;
+		switch (p.getAction()) {
+			case START_DESTROY_BLOCK -> {
+				BlockPos was = startPos;
+				startPos = pos;
+				g.pastDrop = "breaking a block";
+				if (ac.keyAction("breaking a block") || ac.outOfOrder("start breaking") || ac.inMenu("started breaking a block")) return refuse(pos, p.getSequence(), null);
+				// finishing a block is the last thing the keys do in a tick: the next one starts next tick at the soonest
+				if (g.stoppedDigging && ac.wrongOrder("Fast Break", "started breaking a block right after finishing one in the same tick")) {
+					return refuse(pos, p.getSequence(), null);
+				}
+				if (ac.movement.surelyUsing() && ac.flag(Check.BUSY, "Multitask", 1, "started breaking a block while using " + ac.player().getUseItem().getHoverName().getString())) {
+					return refuse(pos, p.getSequence(), null);
+				}
+				ac.group.startDigs++;
+				if (ac.group.startDigs == 1) ac.group.firstDig = pos.asLong();
+				else if (ac.group.firstDig != pos.asLong() && ac.flag(Check.NUKER, 1, "started breaking two blocks in one tick")) {
+					return refuse(pos, p.getSequence(), null);
+				}
+				String bad = reachAndFace(pos, p.getDirection(), null);
+				if (bad != null && ac.flag(Check.BREAK, blockType(bad), 1, bad)) return refuse(pos, p.getSequence(), null);
+				ServerPlayer pl = ac.player();
+				if (!ac.mightBeCreative() && !pl.getAbilities().instabuild) {
+					digPos = pos;
+					digStart = ac.clientTicks;
+					digRate = rate(pos);
+					// a block that breaks right away leaves the client's remembered spot alone
+					if (airRate(pos) < 1) remember(pos, ac.clientTicks);
+				}
+				Vec3[] eyes = eyes(pl);
+				Aimed aim = new Aimed(pos, Vec3.atCenterOf(pos), false, eyes, pl.blockInteractionRange(), "started breaking", walls(eyes, pos), false);
+				aimed.add(aim);
+				if (ac.clientTicks < lockUntil) return refuse(pos, p.getSequence(), null);
+				// A block that breaks right away would be gone before this tick's rotation comes (it's sent after the
+				// keys). So it waits for it: a few ms, the same tick. Others only break on the finish, checked by then.
+				BlockState st = pl.level().getBlockState(pos);
+				if (!st.isAir() && (pl.getAbilities().instabuild || st.getDestroyProgress(pl, pl.level(), pos) >= 1.0F)) {
+					if (pending != null) refuse(pending.pos, pending.seq, null);
+					pending = new Pending(pos, p.getDirection(), p.getSequence(), aim);
+					return true;
+				}
+				return false;
+			}
+			case STOP_DESTROY_BLOCK -> {
+				BlockPos started = startPos;
+				startPos = null;
+				boolean again = g.stoppedDigging;
+				g.stoppedDigging = true;
+				g.pastDrop = "breaking a block";
+				if (ac.keyAction("breaking a block") || ac.outOfOrder("finish breaking") || ac.inMenu("broke a block") || ac.clientTicks < lockUntil) {
+					return refuse(pos, p.getSequence(), null);
+				}
+				// The client only finishes the block it started, or a spot it remembers once it dug it again from 0.
+				// The server breaks a "finish" for the last block it was breaking right away, so finishing an old spot
+				// again too soon breaks whatever got placed there since.
+				if ((started == null || !started.equals(pos)) && !ac.mightBeCreative() && !ac.mightBeSpectator()) {
+					int i = mem(pos);
+					String bad = null;
+					if (i < 0) {
+						bad = "finished breaking a block it never started";
+					} else {
+						float r = rate(pos);
+						long ticks = ac.clientTicks - memFrom[i] + 1;
+						if ((ticks + 1) * (double) r < 1 - 1e-4) {
+							bad = "finished a block it came back to in " + ticks + " ticks, needs " + (int) Math.ceil(1 / Math.max(r, 1e-6));
+						}
+					}
+					if (bad != null && ac.flag(Check.BREAK, "Instant Rebreak", 1, bad)) return refuse(pos, p.getSequence(), null);
+				}
+				// finishing waits 5 ticks before it digs the same spot again
+				remember(pos, ac.clientTicks + 5);
+				if (again && ac.wrongOrder("Fast Break", "finished two blocks in one tick")) return refuse(pos, p.getSequence(), null);
+				if (ac.movement.surelyUsing() && ac.flag(Check.BUSY, "Multitask", 1, "broke a block while using " + ac.player().getUseItem().getHoverName().getString())) {
+					return refuse(pos, p.getSequence(), null);
+				}
+				if (digPos == null || !digPos.equals(pos) || ac.mightBeCreative()) return false;
+				digRate = Math.max(digRate, rate(pos));
+				long ticks = ac.clientTicks - digStart + 1;
+				BlockPos was = digPos;
+				digPos = null;
+				// the client adds its break speed once per tick and finishes at 100%; one tick of slack for lag in effects
+				if ((ticks + 1) * (double) digRate < 1 - 1e-4) {
+					int need = (int) Math.ceil(1 / Math.max(digRate, 1e-6));
+					String type = ac.player().hasEffect(dev.wardenworks.anticheat.platform.Fx.MINING_FATIGUE) ? "Anti Fatigue" : "Fast Break";
+					if (ac.flag(Check.BREAK, type, 1, "broke a block in " + ticks + " ticks, needs " + need)) return refuse(was, p.getSequence(), null);
+				}
+				return false;
+			}
+			case ABORT_DESTROY_BLOCK -> {
+				ac.outOfOrder("stop breaking");
+				ac.keyAction("breaking a block");
+				g.pastDrop = "breaking a block";
+				if (digPos != null && digPos.equals(pos)) digPos = null;
+				if (startPos != null && startPos.equals(pos)) startPos = null;
+				// it stops at 0 and keeps the spot
+				if (!ac.mightBeCreative()) remember(pos, ac.clientTicks);
+				return false;
+			}
+			case RELEASE_USE_ITEM -> {
+				ac.combat.stoppedUsing();
+				ac.movement.released();
+				ac.outOfOrder("let go of an item");
+				boolean drop = ac.keyAction("letting go of an item");
+				g.released = true;
+				g.slotFixed = g.pastDrop = "letting go of an item";
+				return drop;
+			}
+			//#if MC >= 1.21.11
+			case STAB -> {
+				boolean drop = ac.combat.stab();
+				drop = ac.keyAction("stabbing") || ac.outOfOrder("spear stab") || ac.inMenu("stabbed") || drop;
+				g.slotFixed = g.pastDrop = "stabbing";
+				return drop;
+			}
+			//#endif
+			default -> {
+				// dropping and swapping hands: only from the keys, never with a screen open, and before any hit, use
+				// or digging in the same tick (Minecraft.handleKeybinds)
+				boolean swap = p.getAction() == ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND;
+				String what = swap ? "swapping hands" : "dropping an item";
+				boolean drop = ac.keyAction(what) || ac.outOfOrder("item action") || ac.inMenu(swap ? "swapped hands" : "dropped an item");
+				if (!drop && g.pastDrop != null) drop = ac.wrongOrder(swap ? "Offhand" : "Packet Order", what + " right after " + g.pastDrop + " in the same tick");
+				if (!drop && swap && g.dropped) drop = ac.wrongOrder("Offhand", "swapped hands right after dropping an item in the same tick");
+				if (!swap) g.dropped = true;
+				if (drop) ac.player().containerMenu.sendAllDataToRemote();
+				return drop;
+			}
+		}
+	}
+
+	/** Returns true to drop the packet. */
+	public boolean useItemOn(ServerboundUseItemOnPacket p) {
+		boolean drop = useItemOnChecks(p);
+		BlockHitResult hit = p.getHitResult();
+		ac.world.predicting(hit.getBlockPos().relative(hit.getDirection()), p.getSequence(), 1);
+		ac.world.predicting(hit.getBlockPos(), p.getSequence(), 0);
+		return drop;
+	}
+
+	private boolean useItemOnChecks(ServerboundUseItemOnPacket p) {
+		BlockHitResult hit = p.getHitResult();
+		BlockPos pos = hit.getBlockPos();
+		if (useOrder("clicking a block") || ac.outOfOrder("place or use a block") || ac.inMenu("clicked a block")) return refuse(pos, p.getSequence(), hit.getDirection());
+		ServerPlayer pl = ac.player();
+		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
+		String bad = reachAndFace(pos, hit.getDirection(), hit);
+		if (bad == null && !ac.world.unsure(pos) && level.isLoaded(pos)) {
+			BlockState s = level.getBlockState(pos);
+			if (s.getShape(level, pos, CollisionContext.of(pl)).isEmpty()) {
+				// the look ray goes through water and lava like air
+				bad = !s.getFluidState().isEmpty() && s.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock
+						? "clicked " + s.getBlock().getName().getString() + " (liquid interact)"
+						: "clicked " + (s.isAir() ? "air" : s.getBlock().getName().getString()) + " (airplace)";
+			}
+		}
+		if (bad != null && ac.flag(Check.PLACE, blockType(bad), 1, bad)) return refuse(pos, p.getSequence(), hit.getDirection());
+		Vec3[] eyes = eyes(pl);
+		java.util.List<AABB> walls = walls(eyes, pos);
+		// The clicked spot is where the look ray hit, whatever the rotation: a wall on the line from every eye to it
+		// is known right now, so the click is stopped before it opens or places anything.
+		boolean walled = !pl.isPassenger() && behindWall(eyes, hit.getLocation(), walls);
+		aimed.add(new Aimed(pos, hit.getLocation(), true, eyes, pl.blockInteractionRange(), "clicked a block", walls, walled));
+		if (walled && ac.flag(Check.WALL, "Ghost Hand", 1, "clicked a block through a wall")) {
+			lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
+			return refuse(pos, p.getSequence(), hit.getDirection());
+		}
+		return ac.clientTicks < lockUntil && refuse(pos, p.getSequence(), hit.getDirection());
+	}
+
+	/** Returns true to drop the packet. */
+	public boolean useItem(ServerboundUseItemPacket p) {
+		if (useOrder("using an item") || ac.outOfOrder("use an item") || ac.inMenu("used an item")) {
+			ac.conn.ackBlockChangesUpTo(p.getSequence());
+			ac.player().containerMenu.sendAllDataToRemote();
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * The order rules for a use (item, block or entity click): the key part skips uses in a tick it let go of an
+	 * item, does nothing after finishing a block, and reads no use key while an item is in use. True to drop it.
+	 */
+	public boolean useOrder(String what) {
+		AcPlayer.Group g = ac.group;
+		boolean drop = ac.keyAction(what);
+		if (!drop && g.released) {
+			var item = ac.player().getMainHandItem();
+			boolean bow = item.is(net.minecraft.world.item.Items.BOW) || item.is(net.minecraft.world.item.Items.CROSSBOW) || item.is(net.minecraft.world.item.Items.TRIDENT)
+					|| ac.player().getOffhandItem().is(net.minecraft.world.item.Items.BOW);
+			drop = ac.wrongOrder(bow ? "Fast Bow" : "Fast Use", what + " right after letting go of an item in the same tick");
+		}
+		if (!drop && g.stoppedDigging) drop = ac.wrongOrder("Packet Order", what + " after finishing a block in the same tick");
+		if (!drop && ac.movement.surelyUsing()) {
+			drop = ac.flag(Check.BUSY, "Multitask", 1, what + " while using " + ac.player().getUseItem().getHoverName().getString());
+		}
+		if (g.used == null) g.used = what;
+		g.slotFixed = g.pastDrop = what;
+		return drop;
+	}
+
+	/**
+	 * Reach and face checks. The client only clicks what its look ray hits first, inside its block reach. Null if
+	 * fine.
+	 */
+	private String reachAndFace(BlockPos pos, Direction face, BlockHitResult hit) {
+		if (ac.awaitingTeleport() || ac.movement.following()) return null;
+		ServerPlayer pl = ac.player();
+		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
+		double range = pl.blockInteractionRange() + Combat.POS_SLACK + Combat.EPS + (pl.isPassenger() ? 1 : 0);
+		Vec3[] eyes = eyes(pl);
+		AABB box = new AABB(pos);
+		double best = Double.MAX_VALUE;
+		for (Vec3 e : eyes) best = Math.min(best, hit != null ? e.distanceTo(hit.getLocation()) : Combat.distance(e, box));
+		if (best > range) return String.format(Locale.ROOT, "%.2f blocks away, max %.2f", best, pl.blockInteractionRange());
+		if (hit != null && hit.isInside()) return null;
+		if (ac.world.unsure(pos)) return null;
+		// The face the ray went into points toward the eye. With the outline's own bounds, so odd shapes are fine.
+		VoxelShape shape = level.getBlockState(pos).getShape(level, pos, CollisionContext.of(pl));
+		AABB b = shape.isEmpty() ? box : shape.bounds().move(pos);
+		double slack = Combat.POS_SLACK + Combat.EPS;
+		boolean ok = false;
+		for (Vec3 e : eyes) {
+			ok |= switch (face) {
+				case UP -> e.y >= (hit != null ? hit.getLocation().y : b.minY) - slack;
+				case DOWN -> e.y <= (hit != null ? hit.getLocation().y : b.maxY) + slack;
+				case EAST -> e.x >= (hit != null ? hit.getLocation().x : b.minX) - slack;
+				case WEST -> e.x <= (hit != null ? hit.getLocation().x : b.maxX) + slack;
+				case SOUTH -> e.z >= (hit != null ? hit.getLocation().z : b.minZ) - slack;
+				case NORTH -> e.z <= (hit != null ? hit.getLocation().z : b.maxZ) + slack;
+			};
+		}
+		return ok ? null : "clicked the " + face.getName() + " side, which faces away";
+	}
+
+	private static String blockType(String bad) {
+		return bad.contains("liquid interact") ? "Liquid Interact" : bad.contains("airplace") ? "Air Place" : bad.contains("blocks away") ? "Block Reach" : "Wrong Side";
+	}
+
+	static Vec3[] Combat_eyes(ServerPlayer p) {
+		double x = p.getX(), y = p.getY(), z = p.getZ();
+		return new Vec3[] {new Vec3(x, y + p.getEyeHeight(Pose.STANDING), z), new Vec3(x, y + p.getEyeHeight(Pose.CROUCHING), z), new Vec3(x, y + p.getEyeHeight(), z)};
+	}
+
+	/**
+	 * Where it may look from. Waiting for a teleport, the server keeps the old spot and ignores the moves, but the
+	 * client goes on from where it is until the teleport gets there: its own last spot counts too, however far (a
+	 * click out of reach of the server's spot does nothing in vanilla anyway).
+	 */
+	private Vec3[] eyes(ServerPlayer p) {
+		Vec3[] e = Combat_eyes(p);
+		Vec3 own = ac.awaitingTeleport() ? ac.movement.lastSpot() : null;
+		if (own == null || own.distanceToSqr(p.position()) < 1.0E-6) return e;
+		double x = own.x, y = own.y, z = own.z;
+		return new Vec3[] {e[0], e[1], e[2], new Vec3(x, y + p.getEyeHeight(Pose.STANDING), z), new Vec3(x, y + p.getEyeHeight(Pose.CROUCHING), z), new Vec3(x, y + p.getEyeHeight(), z)};
+	}
+
+	private int mem(BlockPos pos) {
+		for (int i = 0; i < memPos.length; i++) if (pos.equals(memPos[i])) return i;
+		return -1;
+	}
+
+	private void remember(BlockPos pos, long from) {
+		if (!pos.equals(memPos[0])) {
+			memPos[1] = memPos[0];
+			memFrom[1] = memFrom[0];
+			memPos[0] = pos.immutable();
+		}
+		memFrom[0] = from;
+	}
+
+	/** A block update for this spot went out: the client can only dig what it has, so it counts from here. */
+	public void blockSent(BlockPos pos) {
+		int i = mem(pos);
+		if (i >= 0) memFrom[i] = Math.max(memFrom[i], ac.clientTicks - 1);
+	}
+
+	/** The client's break speed per tick in the air, its slowest (besides water). */
+	private float airRate(BlockPos pos) {
+		ServerPlayer pl = ac.player();
+		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
+		BlockState s = level.getBlockState(pos);
+		if (s.isAir()) return 1;
+		boolean ground = pl.onGround();
+		pl.setOnGround(false);
+		float a = s.getDestroyProgress(pl, level, pos);
+		pl.setOnGround(ground);
+		return a;
+	}
+
+	/** The client's break speed per tick, at its best (on the ground). */
+	private float rate(BlockPos pos) {
+		ServerPlayer pl = ac.player();
+		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
+		BlockState s = level.getBlockState(pos);
+		if (s.isAir()) return 1;
+		boolean ground = pl.onGround();
+		float a = s.getDestroyProgress(pl, level, pos);
+		pl.setOnGround(true);
+		float b = s.getDestroyProgress(pl, level, pos);
+		pl.setOnGround(ground);
+		return Math.max(a, b);
+	}
+
+	/** Gives the client the real blocks back and confirms its action, so nothing is left half done. */
+	private boolean refuse(BlockPos pos, int sequence, Direction face) {
+		ServerPlayer pl = ac.player();
+		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
+		ac.note("refused " + pos.toShortString() + " #" + sequence + " (" + StackWalker.getInstance().walk(f -> f.skip(1).findFirst().map(x -> "line " + x.getLineNumber()).orElse("?")) + ")");
+		ac.conn.ackBlockChangesUpTo(sequence);
+		for (BlockPos q : BlockPos.betweenClosed(pos.offset(-1, -1, -1), pos.offset(1, 1, 1))) {
+			if (level.isLoaded(q)) ac.conn.send(new ClientboundBlockUpdatePacket(level, q));
+		}
+		if (face != null) ac.conn.send(new ClientboundBlockUpdatePacket(level, pos.relative(face)));
+		if (digPos != null && digPos.equals(pos)) digPos = null;
+		return true;
+	}
+
+	/**
+	 * The rotation the client picked with this tick: what it clicked must be on its look ray, and be the first thing
+	 * that ray hits. The client's pick stops at the first block outline, and at any mob or frame in front of the block
+	 * (then it hits that, or nothing if it's past hitting range).
+	 */
+	public void rotation(float yaw, float pitch, float headYaw) {
+		if (aimed.isEmpty()) return;
+		Vec3 dir = Combat.view(pitch, yaw);
+		// With a spear the client looks along its head (last tick's yaw), and its ray skips mobs nearer than the
+		// spear's min reach; if that finds nothing in reach it picks the normal way. Either look counts.
+		boolean spear = Combat.holdsSpear(ac.player());
+		Vec3[] dirs = spear && headYaw != yaw ? new Vec3[] {dir, Combat.view(pitch, headYaw)} : new Vec3[] {dir};
+		double nearMobs = Combat.spearMinRange(ac.player());
+		Pending held = pending;
+		pending = null;
+		boolean heldOk = true;
+		for (Aimed a : aimed) {
+			long lockBefore = lockUntil;
+			// only geometry: the clicked spot (or block) has to be on the look ray, whatever block the client sees
+			boolean ok = false;
+			// for every eye the ray works from: is a wall or a mob in front of the block?
+			boolean anyClear = false, anyWall = false, anyMob = false;
+			String mob = null;
+			// a break: how far along the look the ray first gets into the block (the client picks no farther than its reach)
+			double nearest = Double.MAX_VALUE;
+			for (Vec3 look : dirs) for (Vec3 eye : a.eyes) {
+				double t;
+				if (a.exact) {
+					// the clicked spot is where the ray hit
+					Vec3 to = a.at.subtract(eye);
+					double along = to.dot(look);
+					if (along < -0.01) continue;
+					double off = to.subtract(look.scale(along)).length();
+					if (off > 0.01 + Combat.POS_SLACK) continue;
+					t = along;
+				} else {
+					t = Combat.entry(eye, look, new AABB(a.pos).inflate(Combat.POS_SLACK + Combat.EPS), a.range + 1);
+					if (t < 0) continue;
+					nearest = Math.min(nearest, t);
+				}
+				ok = true;
+				if (t <= 0.1) {
+					anyClear = true;
+					continue;
+				}
+				Vec3 end = eye.add(look.scale(t - 0.05));
+				boolean wall = false;
+				for (AABB w : a.walls) {
+					if (w.clip(eye, end).isPresent()) {
+						wall = true;
+						break;
+					}
+				}
+				String inFront = wall ? null : mobInFront(eye, look, t - 0.1, nearMobs);
+				if (wall) anyWall = true;
+				else if (inFront != null) {
+					anyMob = true;
+					mob = inFront;
+				} else anyClear = true;
+			}
+			// creative reaches 5; right after a game mode change the client may not know yet
+			double reach = ac.mightBeCreative() ? Math.max(a.range, 5.0) : a.range;
+			if (!ok) {
+				if (ac.flag(a.exact ? Check.PLACE : Check.BREAK, a.exact ? "Scaffold" : "Nuker", 1, a.what + " that isn't where it looked")) {
+					lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
+				}
+			} else if (!a.exact && nearest > reach + Combat.POS_SLACK + Combat.EPS) {
+				if (ac.flag(Check.BREAK, "Block Reach", 1, String.format(Locale.ROOT, "%s %.2f blocks away along its look, max %.2f", a.what, nearest, reach))) {
+					lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
+				}
+			} else if (!anyClear && anyWall && !anyMob) {
+				if (a.walled) lockUntil = Math.max(lockUntil, ac.clientTicks + Combat.LOCK_TICKS);
+				else if (ac.flag(Check.WALL, "Ghost Hand", 1, a.what + " through a wall")) lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
+			} else if (!anyClear && anyMob) {
+				if (ac.flag(Check.WALL, a.exact ? "No Entity Trace" : "No Mining Trace", 1, a.what + " through " + mob + " in front of it")) {
+					lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
+				}
+			}
+			if (held != null && a == held.aim && lockUntil != lockBefore) heldOk = false;
+		}
+		aimed.clear();
+		if (held != null) {
+			if (heldOk && ac.clientTicks >= lockUntil) breakNow(held);
+			else refuse(held.pos, held.seq, null);
+		}
+	}
+
+	/** Every eye's straight line to the clicked spot goes through one of these walls. */
+	private static boolean behindWall(Vec3[] eyes, Vec3 at, java.util.List<AABB> walls) {
+		if (walls.isEmpty()) return false;
+		for (Vec3 eye : eyes) {
+			Vec3 to = at.subtract(eye);
+			double d = to.length();
+			if (d < 0.1) return false;
+			Vec3 end = eye.add(to.scale((d - 0.05) / d));
+			boolean blocked = false;
+			for (AABB w : walls) {
+				if (w.clip(eye, end).isPresent()) {
+					blocked = true;
+					break;
+				}
+			}
+			if (!blocked) return false;
+		}
+		return true;
+	}
+
+	/** Does what vanilla does with a start packet, now that the look checked out. */
+	private void breakNow(Pending h) {
+		ServerPlayer pl = ac.player();
+		ac.movement.restoreGround();
+		pl.gameMode.handleBlockBreakAction(h.pos, ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, h.face, pl.level().getMaxY(), h.seq);
+		ac.conn.ackBlockChangesUpTo(h.seq);
+	}
+
+	/**
+	 * Blocks between the eyes and a clicked block, as they are before this click changes anything (the click marks
+	 * the blocks around it as unsure, and a refused one sends them again). Only solid blocks the client surely has,
+	 * a bit smaller than they are, so grazing a corner never counts.
+	 */
+	private java.util.List<AABB> walls(Vec3[] eyes, BlockPos target) {
+		java.util.ArrayList<AABB> out = new java.util.ArrayList<>(4);
+		if (ac.awaitingTeleport() || ac.movement.following()) return out;
+		ServerPlayer pl = ac.player();
+		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
+		AABB area = new AABB(target);
+		for (Vec3 e : eyes) area = area.minmax(new AABB(e, e));
+		if (area.getXsize() * area.getYsize() * area.getZsize() > 600) return out;
+		CollisionContext ctx = CollisionContext.of(pl);
+		BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
+		for (int x = net.minecraft.util.Mth.floor(area.minX); x <= net.minecraft.util.Mth.floor(area.maxX); x++)
+			for (int y = net.minecraft.util.Mth.floor(area.minY); y <= net.minecraft.util.Mth.floor(area.maxY); y++)
+				for (int z = net.minecraft.util.Mth.floor(area.minZ); z <= net.minecraft.util.Mth.floor(area.maxZ); z++) {
+					m.set(x, y, z);
+					if (m.equals(target) || !level.isLoaded(m) || ac.world.unsure(m)) continue;
+					boolean eyeIn = false;
+					for (Vec3 e : eyes) eyeIn |= BlockPos.containing(e).equals(m);
+					if (eyeIn) continue;
+					BlockState st = level.getBlockState(m);
+					if (st.isAir() || st.getCollisionShape(level, m, ctx).isEmpty()) continue;
+					if (st.getBlock() instanceof net.minecraft.world.level.block.ScaffoldingBlock || st.getBlock() instanceof net.minecraft.world.level.block.LightBlock) continue;
+					for (AABB b : st.getShape(level, m, ctx).toAabbs()) {
+						AABB small = b.move(m).deflate(0.02);
+						if (small.getXsize() > 0 && small.getYsize() > 0 && small.getZsize() > 0) out.add(small);
+					}
+				}
+		return out;
+	}
+
+	/**
+	 * A mob, frame or other entity the client's pick would hit before distance maxT, that has surely stood still
+	 * where we think for a while (moving ones the client may see a bit elsewhere). Its name, or null.
+	 */
+	private String mobInFront(Vec3 eye, Vec3 dir, double maxT, double minT) {
+		if (maxT <= 0) return null;
+		ServerPlayer pl = ac.player();
+		Vec3 end = eye.add(dir.scale(maxT));
+		AABB around = new AABB(eye, end).inflate(1.0);
+		for (var e : pl.level().getEntities(pl, around, e -> !e.isSpectator() && e.isPickable())) {
+			if (e.getRootVehicle() == pl.getRootVehicle()) continue;
+			AABB box = ac.entities.settledBox(e.getId(), e.getBbWidth(), e.getBbHeight());
+			if (box == null) continue;
+			// a little smaller than it is, so being off by a hair never counts
+			box = box.inflate(e.getPickRadius() - 0.1);
+			if (box.getSize() <= 0 || box.contains(eye)) continue;
+			if (Combat.entry(eye, dir, box, maxT) >= minT) return Combat.name(e);
+		}
+		return null;
+	}
+
+	public void tickEnd() {
+		if (!aimed.isEmpty()) {
+			if (ac.movement.riding()) {
+				aimed.clear();
+				if (pending != null) breakNow(pending);
+				pending = null;
+			} else rotation(ac.movement.lastYaw(), ac.movement.lastPitch(), ac.movement.lastYaw());
+		} else if (pending != null) {
+			breakNow(pending);
+			pending = null;
+		}
+		if (digPos != null) {
+			if (ac.clientTicks - digStart > 20 * 60) digPos = null;
+			else digRate = Math.max(digRate, rate(digPos));
+		}
+	}
+}

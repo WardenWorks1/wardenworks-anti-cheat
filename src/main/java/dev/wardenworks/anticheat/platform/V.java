@@ -1,0 +1,87 @@
+package dev.wardenworks.anticheat.platform;
+
+import net.minecraft.resources.ResourceKey;
+
+/** Small things whose names changed between Minecraft versions. */
+public final class V {
+	private V() {
+	}
+
+	/** The client says when it's done loading the world (1.21.4+). */
+	//#if MC >= 1.21.4
+	public static final boolean LOADED_PACKET = true;
+	//#else
+	public static final boolean LOADED_PACKET = false;
+	//#endif
+
+	/** Like "minecraft:overworld". */
+	public static String id(ResourceKey<?> k) {
+		//#if MC >= 1.21.11
+		return k.identifier().toString();
+		//#else
+		return k.location().toString();
+		//#endif
+	}
+
+	/** The speed in a velocity packet. */
+	public static net.minecraft.world.phys.Vec3 motion(net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket m) {
+		//#if MC >= 26.1
+		return m.movement();
+		//#elif MC >= 1.21.9
+		return m.getMovement();
+		//#else
+		return new net.minecraft.world.phys.Vec3(m.getXa(), m.getYa(), m.getZa());
+		//#endif
+	}
+
+	/** The player's world (ServerPlayer.level() only says ServerLevel since 1.21.6). */
+	public static net.minecraft.server.level.ServerLevel level(net.minecraft.server.level.ServerPlayer p) {
+		//#if MC >= 1.21.6
+		return p.level();
+		//#else
+		return p.serverLevel();
+		//#endif
+	}
+
+	/** Entity.canBeCollidedWith: since 1.21.6 it asks who bumps into it. */
+	public static boolean collides(net.minecraft.world.entity.Entity e, net.minecraft.world.entity.Entity by) {
+		//#if MC >= 1.21.6
+		return e.canBeCollidedWith(by);
+		//#else
+		return e.canBeCollidedWith();
+		//#endif
+	}
+
+	public static int motionId(net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket m) {
+		//#if MC >= 26.1
+		return m.id();
+		//#else
+		return m.getId();
+		//#endif
+	}
+
+	public static int x(net.minecraft.world.level.ChunkPos c) {
+		//#if MC >= 26.1
+		return c.x();
+		//#else
+		return c.x;
+		//#endif
+	}
+
+	public static int z(net.minecraft.world.level.ChunkPos c) {
+		//#if MC >= 26.1
+		return c.z();
+		//#else
+		return c.z;
+		//#endif
+	}
+
+	/** Like "overworld". */
+	public static String path(ResourceKey<?> k) {
+		//#if MC >= 1.21.11
+		return k.identifier().getPath();
+		//#else
+		return k.location().getPath();
+		//#endif
+	}
+}

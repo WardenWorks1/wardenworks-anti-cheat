@@ -1,0 +1,19 @@
+pluginManagement {
+	repositories {
+		gradlePluginPortal()
+		maven { url = 'https://repo.papermc.io/repository/maven-public/' }
+	}
+}
+
+rootProject.name = 'wardenworks-anti-cheat-plugin'
+include ':boot'
+
+// One subproject per version group, all built from src/ (see Preprocess in build.gradle).
+// `-Pmc=1.21.11` (or a comma list) only sets up those groups.
+def groups = ['1.21.3', '1.21.4', '1.21.5', '1.21.8', '1.21.10', '1.21.11', '26.1', '26.2']
+def only = providers.gradleProperty('mc').orNull
+if (only != null) groups = only.split(',').collect { it.trim() }
+groups.each { v ->
+	include(":$v")
+	project(":$v").projectDir = file("versions/$v")
+}

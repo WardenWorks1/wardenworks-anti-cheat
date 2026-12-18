@@ -1,0 +1,736 @@
+package dev.wardenworks.anticheat.core;
+
+import dev.wardenworks.anticheat.checks.Blocks;
+import dev.wardenworks.anticheat.checks.Combat;
+import dev.wardenworks.anticheat.checks.InvMove;
+import dev.wardenworks.anticheat.checks.Timer;
+import dev.wardenworks.anticheat.net.ConnState;
+import dev.wardenworks.anticheat.net.Lag;
+import dev.wardenworks.anticheat.sim.Movement;
+import dev.wardenworks.anticheat.world.ClientEntities;
+import dev.wardenworks.anticheat.world.ClientWorld;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.UUID;
+import net.minecraft.core.BlockPos;
+import net.minecraft.util.Mth;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.ServerboundPongPacket;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.world.entity.PositionMoveRotation;
+import net.minecraft.world.entity.Relative;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.CollisionContext;
+import org.jetbrains.annotations.Nullable;
+
+/** Everything the anti-cheat knows about one connected player. Server thread only. */
+public final class AcPlayer {
+	public static final String BYPASS_PERMISSION = "wardenworks.anticheat.bypass";
+
+	public final ServerGamePacketListenerImpl conn;
+	public final Lag lag = new Lag(this);
+	public final ConnState net;
+	public final Timer timer = new Timer(this);
+	public final ClientEntities entities = new ClientEntities(this);
+	public final ClientWorld world = new ClientWorld(this);
+	public final Combat combat = new Combat(this);
+	/** Made in the constructor: it reads the player, which field initializers can't see yet. */
+	public final Movement movement;
+	public final Blocks blocks = new Blocks(this);
+	public final InvMove invMove = new InvMove(this);
+
+	private final double[] vl = new double[Check.values().length];
+	private final long[] vlTime = new long[Check.values().length];
+	private final long[] contextLogged = new long[Check.values().length];
+
+	// ------------------------------------------------------------ what the client knows (with lag)
+	public final Known<GameType> gameMode;
+	public final Known<Abilities> abilities;
+
+	public record Abilities(boolean flying, boolean mayfly, boolean instabuild, float flyingSpeed, float walkingSpeed) {
+		static Abilities of(net.minecraft.world.entity.player.Abilities a) {
+			return new Abilities(a.flying, a.mayfly, a.instabuild, a.getFlyingSpeed(), a.getWalkingSpeed());
+		}
+	}
+
+	/** Teleports sent and not accepted yet, oldest first. */
+	public final ArrayDeque<Teleport> teleports = new ArrayDeque<>();
+
+	public record Teleport(int id, PositionMoveRotation change, Set<Relative> relatives, int stamp) {
+	}
+
+	/** The last accepted teleport, used to check its echo. */
+	public @Nullable Teleport accepted;
+	/** The next move should be the echo of a teleport we just got the accept for. */
+	public boolean expectEcho;
+	/** Rotation packets sent and not echoed yet. */
+	public int rotationEchoes;
+
+	/** The client's own sprint state as it last sent it, and whether we know it (unknown right after a respawn). */
+	public boolean clientSprinting;
+	public boolean sprintKnown = true;
+	/** Client tick it last showed it sprints without telling us (a stop with no start). */
+	public long hidSprintTick = -100_000;
+	/** The hotbar slot the client last sent. */
+	public int clientSlot;
+	/** Respawn sent with this stamp: the client gets a new player object then. -1 if none pending. */
+	/** The first teleport after a respawn. Once the client accepts it, it has its new player (sprint off). */
+	private boolean respawnPending;
+	private int respawnTeleport = Integer.MIN_VALUE;
+	/** False from a respawn until the client says it has loaded. */
+	public boolean clientLoaded;
+
+	// ------------------------------------------------------------ client ticks
+	/** Tick end packets received. */
+	public long clientTicks;
+	public final Group group = new Group();
+	private long lastTickEndNanos = System.nanoTime();
+
+	/** What came in during the current client tick. Reset at every tick end. */
+	public static final class Group {
+		/** Movement, input or sprint packets came: anything after that from the key-action part is out of order. */
+		public boolean late;
+		public int moves;
+		/** Movements this tick: where the player was before the first, how far up and sideways they went from there, and an "on the ground" with no position among them. */
+		public @Nullable Vec3 moveStart;
+		public double moveRise, moveSide;
+		public boolean groundOnly;
+		public int attackTarget = -1;
+		public boolean swingOwed;
+		public int startDigs;
+		/** Hotbar slot packets this tick. A vanilla client sends at most two: one as the tick starts, one before a hit or use after a hotbar key. */
+		public int slotPackets;
+		public long firstDig;
+		public boolean clicked;
+		public boolean moved;
+		/**
+		 * Something only the keys send (hit, use, dig, swing, drop, hotbar) came this tick, and what. The client reads
+		 * keys only with no screen open, and inventory clicks come between ticks, so no click can follow it.
+		 */
+		public @Nullable String acted;
+		/** An entity hit, or a use, release or stab: the hotbar slot was sent right before it and can't change after. */
+		public @Nullable String slotFixed;
+		/** Let go of an item: the key part skips hits and uses this tick (Minecraft.handleKeybinds). */
+		public boolean released;
+		/** Used an item, a block or an entity this tick: hits all come before uses. */
+		public @Nullable String used;
+		/** Finished breaking a block: that's the last thing the keys do in a tick. */
+		public boolean stoppedDigging;
+		/** A hit, use, dig, release, stab or pick: swapping hands and dropping come before all of those. */
+		public @Nullable String pastDrop;
+		public boolean dropped;
+		/** An inventory click came and no close after it: the screen was open, so the keys can't do anything. */
+		public boolean clickOpen;
+		/** Every screen change we sent had reached the client before that click, and none was sent since. */
+		public boolean clickSafe;
+		public int clickSeq;
+		public String clickType = "";
+
+		void reset() {
+			slotPackets = 0;
+			late = false;
+			moves = 0;
+			moveStart = null;
+			moveRise = moveSide = 0;
+			groundOnly = false;
+			attackTarget = -1;
+			swingOwed = false;
+			startDigs = 0;
+			firstDig = 0;
+			clicked = false;
+			moved = false;
+			acted = null;
+			slotFixed = null;
+			released = false;
+			used = null;
+			stoppedDigging = false;
+			pastDrop = null;
+			dropped = false;
+			clickOpen = false;
+			clickSafe = false;
+		}
+	}
+
+	// ------------------------------------------------------------ misc
+	private final ArrayDeque<String> recent = new ArrayDeque<>();
+	public final List<UUID> debugWatchers = new ArrayList<>(1);
+	private boolean bypass;
+	private long bypassCheckedAt;
+	private final long joinedAt = System.currentTimeMillis();
+	/** Why this player isn't checked at all (fake player, Bedrock, other version), or null. */
+	public @Nullable String skipReason;
+	/** A fake player (Carpet bot and such): no real client, nothing to check or ping. */
+	public final boolean fake;
+	private long pongFlaggedAt;
+
+	/** Our hook in this player's network pipeline, or null for a fake player with no real connection. */
+	public final @Nullable dev.wardenworks.anticheat.platform.NetHandler handler;
+
+	AcPlayer(ServerGamePacketListenerImpl conn, @Nullable dev.wardenworks.anticheat.platform.NetHandler handler) {
+		this.conn = conn;
+		this.handler = handler;
+		this.net = handler != null ? handler.state : new ConnState();
+		ServerPlayer p = conn.player;
+		movement = new Movement(this);
+		gameMode = new Known<>(p.gameMode());
+		abilities = new Known<>(Abilities.of(p.getAbilities()));
+		clientSlot = 0;
+		// before 1.21.4 there's no "loaded" packet: the client plays as soon as it has the world
+		clientLoaded = !dev.wardenworks.anticheat.platform.V.LOADED_PACKET;
+		skipReason = Exempt.whyNotChecked(p);
+		fake = p.getClass() != ServerPlayer.class;
+	}
+
+	public ServerPlayer player() {
+		return conn.player;
+	}
+
+	public String name() {
+		return conn.player.getScoreboardName();
+	}
+
+	public UUID uuid() {
+		return conn.player.getUUID();
+	}
+
+	void joined() {
+		LogFile.write(name() + " joined" + (skipReason != null ? " (not checked: " + skipReason + ")" : "") + " " + Exempt.clientInfo(this));
+	}
+
+	/** Gone: kicked or quit. Packets still in the pipe after that mean nothing. */
+	private boolean gone;
+
+	void left() {
+		gone = true;
+		movement.left();
+	}
+
+	/** Not checked at all right now: bypass permission, fake player, Bedrock, other version or a disabled world. */
+	public boolean exempt() {
+		if (skipReason != null || gone) return true;
+		long now = System.currentTimeMillis();
+		if (now - bypassCheckedAt > 5000) {
+			bypassCheckedAt = now;
+			bypass = dev.wardenworks.anticheat.platform.Perms.has(conn.player, BYPASS_PERMISSION);
+		}
+		if (bypass) return true;
+		return !AntiCheat.config.disabledWorlds.isEmpty()
+				&& AntiCheat.config.disabledWorlds.contains(dev.wardenworks.anticheat.platform.V.id(conn.player.level().dimension()));
+	}
+
+	public boolean on(Check c) {
+		return AntiCheat.config.enabled && AntiCheat.config.on(c.id) && !exempt();
+	}
+
+	// ------------------------------------------------------------ violations
+
+	public double vl(Check c) {
+		int i = c.ordinal();
+		long now = System.currentTimeMillis();
+		if (vlTime[i] != 0 && vl[i] > 0) vl[i] = Math.max(0, vl[i] - c.decayPerSecond * (now - vlTime[i]) / 1000.0);
+		vlTime[i] = now;
+		return vl[i];
+	}
+
+	void setVl(Check c, double v) {
+		vl[c.ordinal()] = v;
+		vlTime[c.ordinal()] = System.currentTimeMillis();
+	}
+
+	/** See {@link Flags#flag}. */
+	public boolean flag(Check c, double weight, String detail) {
+		return Flags.flag(this, c, c.id, weight, detail);
+	}
+
+	/** With the exact kind of cheat it looks like (Hover, Spider, No Slow...), shown in alerts and the menu. */
+	public boolean flag(Check c, String type, double weight, String detail) {
+		return Flags.flag(this, c, type, weight, detail);
+	}
+
+	boolean shouldLogContext(Check c) {
+		long now = System.currentTimeMillis();
+		if (now - contextLogged[c.ordinal()] < 3_000) return false;
+		contextLogged[c.ordinal()] = now;
+		return true;
+	}
+
+	// ------------------------------------------------------------ packet log and debug
+
+	public void note(String line) {
+		recent.add(clientTicks + " " + line);
+		if (recent.size() > 60) recent.poll();
+	}
+
+	void notePacket(Packet<?> p) {
+		String n = p.type().id().getPath();
+		// enough to replay what happened when a flag needs looking into
+		String more = switch (p) {
+			case ServerboundPlayerCommandPacket c -> " " + c.getAction().name().toLowerCase(Locale.ROOT);
+			case net.minecraft.network.protocol.game.ServerboundPlayerActionPacket a ->
+					" " + a.getAction().name().toLowerCase(Locale.ROOT) + " " + a.getPos().toShortString() + " #" + a.getSequence();
+			case net.minecraft.network.protocol.game.ServerboundPlayerInputPacket i -> " " + Movement.keys(i.input()).trim();
+			case ServerboundMovePlayerPacket m when m.hasPosition() ->
+					String.format(Locale.ROOT, " %.4f %.4f %.4f%s%s%s", m.getX(0), m.getY(0), m.getZ(0), m.hasRotation() ? String.format(Locale.ROOT, " yaw %.1f", m.getYRot(0)) : "",
+							m.isOnGround() ? " ground" : "", m.horizontalCollision() ? " wall" : "");
+			case ServerboundMovePlayerPacket m when m.hasRotation() -> String.format(Locale.ROOT, " yaw %.1f", m.getYRot(0));
+			case Packet<?> i when i instanceof net.minecraft.network.protocol.game.ServerboundInteractPacket || Combat.isAttack(i) -> {
+				var e = conn.player.level().getEntity(Combat.targetId(i));
+				yield (Combat.isAttack(i) ? " attack " : " use ") + (e == null ? "?" : e.getType().toShortString()
+						+ String.format(Locale.ROOT, " %.4f %.4f", e.getX(), e.getZ()));
+			}
+			default -> "";
+		};
+		if (p instanceof ServerboundMovePlayerPacket m && m.hasPosition()) lastClaim = new Vec3(m.getX(0), m.getY(0), m.getZ(0));
+		recent.add(clientTicks + " < " + n + more);
+		if (recent.size() > 60) recent.poll();
+	}
+
+	private Vec3 lastClaim;
+
+	/** For a vanilla "moved wrongly" teleport: the server's blocks in the way of the spot the client said it moved to. */
+	private String inTheWay() {
+		if (lastClaim == null) return "";
+		var pl = conn.player;
+		var box = pl.getDimensions(pl.getPose()).makeBoundingBox(lastClaim).deflate(1.0E-5);
+		StringBuilder b = new StringBuilder();
+		for (var q : BlockPos.betweenClosed(BlockPos.containing(box.minX, box.minY - 0.5, box.minZ), BlockPos.containing(box.maxX, box.maxY, box.maxZ))) {
+			var st = pl.level().getBlockState(q);
+			var shape = st.getCollisionShape(pl.level(), q, CollisionContext.of(pl));
+			if (shape.isEmpty()) continue;
+			for (var a : shape.toAabbs()) {
+				if (a.move(q).intersects(box)) {
+					b.append(b.isEmpty() ? ", in the way: " : ", ").append(st.getBlock().getName().getString()).append(" at ").append(q.toShortString());
+					break;
+				}
+			}
+		}
+		return b.toString();
+	}
+
+	String recentPackets() {
+		StringBuilder b = new StringBuilder("  last packets of ").append(name()).append(" (client tick, what):");
+		for (String s : recent) b.append("\n    ").append(s);
+		return b.toString();
+	}
+
+	public String describe() {
+		ServerPlayer p = conn.player;
+		return String.format(Locale.ROOT, "ping %dms, pos %.3f %.3f %.3f, %s, tick %d, %s", lag.pingMs(), p.getX(), p.getY(), p.getZ(),
+				dev.wardenworks.anticheat.platform.V.id(p.level().dimension()), clientTicks, movement.describe());
+	}
+
+	public void debugLine(String text) {
+		if (debugWatchers.isEmpty() || AntiCheat.server == null) return;
+		Component c = Component.literal("[AC " + name() + "] " + text);
+		for (UUID id : debugWatchers) {
+			ServerPlayer w = AntiCheat.server.getPlayerList().getPlayer(id);
+			if (w != null) w.sendSystemMessage(c, true);
+		}
+	}
+
+	public long onlineMillis() {
+		return System.currentTimeMillis() - joinedAt;
+	}
+
+	// ------------------------------------------------------------ lag bookkeeping
+
+	/** Pongs confirmed everything before ping number {@code confirmed}. */
+	public void confirmedUpTo(int confirmed) {
+		// The client takes a teleport the moment it handles it, before any ping sent after it. One that answers later
+		// pings and still hasn't taken it skipped it, and would keep moving where the server can't check anything.
+		Teleport first = teleports.peek();
+		if (first != null && confirmed - first.stamp() > 1 && first.id() != skippedTeleport) {
+			skippedTeleport = first.id();
+			flag(Check.BADPACKETS, "No Teleport", 1, "answered pings sent after teleport #" + first.id() + " but never took it");
+		}
+		gameMode.settle(confirmed);
+		abilities.settle(confirmed);
+		entities.confirmed(confirmed);
+		world.confirmed(confirmed);
+		movement.confirmed(confirmed);
+		timer.confirmed(confirmed);
+	}
+
+	/** A respawn or dimension change was sent. */
+	public void respawnSent() {
+		screenSent();
+		respawnPending = true;
+		movement.newClientPlayer();
+		sprintKnown = false;
+		clientLoaded = !dev.wardenworks.anticheat.platform.V.LOADED_PACKET;
+		movement.respawned();
+	}
+
+	/** End of every server tick. */
+	void endServerTick() {
+		if (fake) return;
+		lag.endServerTick();
+		long waiting = lag.oldestWaitingMs();
+		// A client that keeps playing but won't answer pings is holding them back on purpose.
+		long now = System.currentTimeMillis();
+		if (waiting > 30_000 && System.nanoTime() - lastTickEndNanos < 2_000_000_000L && now - pongFlaggedAt > 30_000) {
+			pongFlaggedAt = now;
+			flag(Check.PONG, "Ping Spoof", 1, "no answer to a ping for " + waiting / 1000 + " s while still playing");
+		}
+		movement.endServerTick();
+	}
+
+	// ------------------------------------------------------------ incoming packets (called by Incoming)
+
+	/** Every incoming game packet, in order, on the server thread, before vanilla handles it. */
+	public void seen(Packet<?> p) {
+		notePacket(p);
+	}
+
+	/** A tick end packet: the client finished a tick. */
+	public void tickEnd(long arrivedNanos) {
+		lastTickEndNanos = arrivedNanos;
+		if (group.swingOwed && !mightBeSpectator()) combat.noSwing();
+		if (group.moves == 0) movement.tickWithoutMove();
+		invMove.tickEnd();
+		timer.tickEnd(arrivedNanos);
+		blocks.tickEnd();
+		combat.tickEnd();
+		boolean using = conn.player.isUsingItem();
+		if (using != notedUsing) {
+			notedUsing = using;
+			note(using ? "server started using " + conn.player.getUseItem().getItem() + " (" + conn.player.getUseItemRemainingTicks() + " ticks left)" : "server stopped using");
+		}
+		clientTicks++;
+		group.reset();
+	}
+
+	private boolean notedUsing;
+	private int skippedTeleport = Integer.MIN_VALUE;
+
+	/** True if the client might be in spectator mode right now. */
+	public boolean mightBeSpectator() {
+		return gameMode.maybe(g -> g == GameType.SPECTATOR);
+	}
+
+	public boolean mightBeCreative() {
+		return gameMode.maybe(g -> g == GameType.CREATIVE);
+	}
+
+	/** A menu we opened (chest, furnace, horse...) and when we sent it. */
+	private int menuId = -1, menuStamp;
+
+	public void menuOpened(int id) {
+		menuId = id;
+		menuStamp = lag.stamp();
+		screenSent();
+	}
+
+	/** Packets we sent that open or shut a screen on the client (menus, books, signs, dialogs, death, respawn). */
+	private int screenSeq, screenStamp = -1;
+
+	public void screenSent() {
+		screenSeq++;
+		screenStamp = lag.stamp();
+	}
+
+	public int screenSeq() {
+		return screenSeq;
+	}
+
+	/** The client has every screen change we sent. */
+	public boolean screensSettled() {
+		return screenStamp < 0 || lag.has(screenStamp);
+	}
+
+	/**
+	 * A packet only the keys send (Minecraft.handleKeybinds). Keys aren't read with a screen open, so after an
+	 * inventory click with no close it can't come, unless we opened or shut a screen in between. Returns true to drop
+	 * it.
+	 */
+	public boolean keyAction(String what) {
+		boolean drop = group.clickOpen && group.clickSafe && group.clickSeq == screenSeq && !mightBeSpectator() && invMove.keysWithScreen(what);
+		group.acted = what;
+		return drop;
+	}
+
+	/** Pick block (middle click). True to drop it. */
+	public boolean pick() {
+		boolean drop = keyAction("picking a block");
+		group.pastDrop = "picking a block";
+		return drop;
+	}
+
+	/**
+	 * A packet the vanilla key part can't send at this point of the tick (see Minecraft.handleKeybinds for the
+	 * order). True to drop it.
+	 */
+	public boolean wrongOrder(String type, String what) {
+		if (mightBeSpectator()) return false;
+		return flag(Check.ORDER, type, 1, what);
+	}
+
+	/**
+	 * The client surely has one of our menus open. With a screen open the vanilla client never reads its keys or
+	 * mouse for the world: no hits, swings, digging, placing, using, dropping or walking.
+	 */
+	public boolean menuOpen() {
+		ServerPlayer p = player();
+		return menuId >= 0 && p.containerMenu != p.inventoryMenu && p.containerMenu.containerId == menuId && lag.has(menuStamp);
+	}
+
+	/** Flags something a client can't do with a menu open. True to drop it. */
+	public boolean inMenu(String what) {
+		return menuOpen() && !mightBeSpectator() && flag(Check.BADPACKETS, "Action In Menu", 1, what + " with a menu open");
+	}
+
+	/**
+	 * A packet from the key-action part of a client tick (attack, use, swing, hotbar, dig). Returns true if it came
+	 * after movement in the same tick, which a vanilla client never does.
+	 */
+	public boolean outOfOrder(String what) {
+		return outOfOrder("Packet Order", what);
+	}
+
+	public boolean outOfOrder(String type, String what) {
+		if (!group.late || conn.player.isPassenger() || movement.riding()) return false;
+		return flag(Check.ORDER, type, 1, what + " after movement in the same tick");
+	}
+
+	/** Movement, input, sprint, abilities: everything from here on in this tick is the movement part. */
+	public void lateStage() {
+		group.late = true;
+	}
+
+	/** Sprint start/stop from the client. Returns true if it should be ignored. */
+	private boolean sprintCommand(boolean start) {
+		lateStage();
+		if (sprintKnown && clientSprinting == start) {
+			clientSprinting = start;
+			// (Arrow Damage starts a sprint on every shot, standing still)
+			if (start) return flag(Check.BADPACKETS, shootsArrows(conn.player) ? "Arrow Damage" : "Sprint Spam", 1, "start sprinting twice in a row");
+			// a stop with no start: it sprinted without telling us, like anti hunger does to skip the hunger cost
+			hidSprintTick = clientTicks;
+			return flag(Check.BADPACKETS, "Anti Hunger", 1, "stopped sprinting without starting first, so it hid its sprint");
+		}
+		clientSprinting = start;
+		// Loaded in with no teleport still on its way: the respawn is behind it, so this is the state of the player the
+		// client has now (covers a respawn teleport that went out before we saw the respawn).
+		if (!sprintKnown && clientLoaded && teleports.isEmpty() && respawnTeleport == Integer.MIN_VALUE) {
+			sprintKnown = true;
+			respawnPending = false;
+		}
+		return movement.sprintCommand(start);
+	}
+
+	/** A hotbar slot we set on the client: its next slot packet may just repeat it. */
+	private int heldEcho = -1, heldEchoStamp;
+
+	public void heldSlotSent(int slot) {
+		heldEcho = slot;
+		heldEchoStamp = lag.stamp();
+	}
+
+	public boolean carriedItem(int slot) {
+		boolean bad = false;
+		if (heldEcho >= 0 && slot != heldEcho && lag.has(heldEchoStamp)) heldEcho = -1;
+		if (slot < 0 || slot >= 9) bad = flag(Check.BADPACKETS, "Bad Slot", 1, "hotbar slot " + slot);
+		else if (slot == heldEcho) {
+			// the answer to a slot change we sent: the client sends back what it now holds
+			heldEcho = -1;
+		} else if (slot == clientSlot) bad = flag(Check.BADPACKETS, "Slot Spam", 1, "same hotbar slot twice in a row (" + slot + ")");
+		else if (++group.slotPackets > 2 && flag(Check.BADPACKETS, "Slot Spam", 1, "changed hotbar slot " + group.slotPackets + " times in one tick")) {
+			conn.send(new net.minecraft.network.protocol.game.ClientboundSetHeldSlotPacket(conn.player.getInventory().getSelectedSlot()));
+			return true;
+		}
+		else if (group.slotFixed != null && wrongOrder("Attribute Swap", "changed hotbar slot right after " + group.slotFixed + " in the same tick")) {
+			// The hit already used the other item: no more hits for a while, and the client gets its real slot back.
+			combat.lock();
+			conn.send(new net.minecraft.network.protocol.game.ClientboundSetHeldSlotPacket(conn.player.getInventory().getSelectedSlot()));
+			movement.slotChanged();
+			return true;
+		} else if (group.stoppedDigging && wrongOrder("Packet Order", "changed hotbar slot after finishing a block in the same tick")) {
+			conn.send(new net.minecraft.network.protocol.game.ClientboundSetHeldSlotPacket(conn.player.getInventory().getSelectedSlot()));
+			movement.slotChanged();
+			return true;
+		}
+		if (group.acted == null) group.acted = "changing hotbar slot";
+		clientSlot = slot;
+		movement.slotChanged();
+		if (outOfOrder("hotbar change")) return true;
+		return bad;
+	}
+
+	/** A teleport accept. */
+	public void acceptTeleport(int id) {
+		Teleport t = null;
+		for (Teleport x : teleports) if (x.id == id) t = x;
+		if (t == null) return;
+		boolean respawned = false;
+		while (!teleports.isEmpty()) {
+			Teleport x = teleports.poll();
+			respawned |= x.id == respawnTeleport;
+			if (x == t) break;
+		}
+		if (respawned) {
+			// The client made a new player object: sprint starts off. Its packets after this are about that player.
+			// (A pong can't tell us this: the client may handle the respawn and start sprinting a tick before it
+			// gets the ping.)
+			respawnTeleport = Integer.MIN_VALUE;
+			clientSprinting = false;
+			sprintKnown = true;
+		}
+		accepted = t;
+		expectEcho = true;
+		movement.teleportAccepted(t);
+	}
+
+	public void teleportSent(Teleport tp) {
+		String caller = teleportCaller();
+		note(String.format(Locale.ROOT, "teleport #%d sent to %.4f %.4f %.4f%s (%s%s)", tp.id(), tp.change().position().x, tp.change().position().y, tp.change().position().z,
+				tp.relatives().isEmpty() ? "" : " relative", caller, caller.startsWith("ServerGamePacketListenerImpl.handleMovePlayer") ? inTheWay() : ""));
+		teleports.add(tp);
+		if (respawnPending) {
+			respawnPending = false;
+			respawnTeleport = tp.id();
+		}
+		movement.teleportSent(tp);
+	}
+
+	/** Who sent a teleport, for the flag log: the first caller outside the network code. */
+	private static String teleportCaller() {
+		return StackWalker.getInstance().walk(f -> f
+				.map(x -> x.getClassName().substring(x.getClassName().lastIndexOf('.') + 1) + "." + x.getMethodName())
+				.filter(n -> !n.startsWith("AcPlayer.") && !n.startsWith("Outgoing.") && !n.startsWith("Connection") && !n.contains("$")
+						&& !n.startsWith("ServerGamePacketListenerImpl.teleport") && !n.startsWith("ServerCommonPacketListenerImpl.send"))
+				.limit(2).reduce((a, b) -> a + " < " + b).orElse("?"));
+	}
+
+	public boolean awaitingTeleport() {
+		return !teleports.isEmpty();
+	}
+
+	public void pong(ServerboundPongPacket p) {
+		long t = net.pollPong();
+		timer.pongArrived(t);
+		lag.pong(p.getId(), t);
+	}
+
+	public void loaded() {
+		clientLoaded = true;
+		movement.loaded();
+	}
+
+	/** A movement packet. Returns true to drop it (a setback was sent instead). */
+	public boolean move(ServerboundMovePlayerPacket p) {
+		boolean echo = false;
+		if (expectEcho) {
+			expectEcho = false;
+			echo = p instanceof ServerboundMovePlayerPacket.PosRot && !p.isOnGround() && !p.horizontalCollision();
+		} else if (rotationEchoes > 0 && p instanceof ServerboundMovePlayerPacket.Rot && !p.isOnGround() && !p.horizontalCollision()) {
+			rotationEchoes--;
+			echo = true;
+		}
+		if (echo && accepted != null && !conn.player.isPassenger() && !movement.riding()
+				&& !accepted.relatives().contains(Relative.Y_ROT) && !accepted.relatives().contains(Relative.X_ROT)) {
+			// a teleport that sets the rotation: the client turns to it and says so in this very packet
+			float y = accepted.change().yRot(), x = Math.clamp(accepted.change().xRot() % 360.0F, -90.0F, 90.0F);
+			if (Math.abs(p.getYRot(y) - y) > 1e-3 || Math.abs(p.getXRot(x) - x) > 1e-3) {
+				flag(Check.BADPACKETS, "No Rotate", 1, String.format(Locale.ROOT, "kept its own rotation (%.1f, %.1f) after a teleport set it to (%.1f, %.1f)", p.getYRot(y), p.getXRot(x), y, x));
+			}
+		}
+		if (p.hasRotation() && Math.abs(p.getXRot(0)) > 90.0F) {
+			flag(Check.BADPACKETS, "Bad Rotation", 1, String.format(Locale.ROOT, "looked %.1f degrees up or down (max 90)", p.getXRot(0)));
+		}
+		if (!echo) {
+			group.moves++;
+			if (group.moveStart == null) group.moveStart = conn.player.position();
+			if (p.hasPosition()) {
+				Vec3 from = group.moveStart;
+				group.moveRise = Math.max(group.moveRise, p.getY(from.y) - from.y);
+				group.moveSide = Math.max(group.moveSide, Math.sqrt(Mth.square(p.getX(from.x) - from.x) + Mth.square(p.getZ(from.z) - from.z)));
+			} else if (p.isOnGround() && !conn.player.onGround()) {
+				group.groundOnly = true;
+			}
+			if (group.moves == 2) flag(Check.BADPACKETS, extraMoveName(), 1, "two movements in one tick");
+			lateStage();
+		}
+		return movement.move(p, echo);
+	}
+
+	/**
+	 * What more than one movement in a tick is for (a vanilla client sends one), going by what the player holds and
+	 * how the moves went: the cheat's name. A mace with a jump faked before the hit (Mace Damage), a bow let go after
+	 * a fake run-up (Arrow Damage), "on the ground" mid-fall (No Fall), a tiny hop in place before a hit (Criticals),
+	 * up onto a block in one go (Step).
+	 */
+	public String extraMoveName() {
+		ServerPlayer pl = conn.player;
+		if (pl.getMainHandItem().is(Items.MACE)) return "Mace Damage";
+		if (shootsArrows(pl)) return "Arrow Damage";
+		if (group.groundOnly) return "No Fall";
+		if (group.moveRise > 0 && group.moveRise <= 0.2 && group.moveSide < 0.01) return "Criticals";
+		if (group.moveRise > 0.2 && group.moveRise < 1.3) return "Step";
+		return "Extra Move";
+	}
+
+	/** This tick has more than one movement in it so far. */
+	public boolean extraMoves() {
+		return group.moves >= 2;
+	}
+
+	/** Drawing a bow, crossbow or trident. */
+	public static boolean shootsArrows(ServerPlayer pl) {
+		ItemStack u = pl.getUseItem();
+		return pl.isUsingItem() && (u.is(Items.BOW) || u.is(Items.CROSSBOW) || u.is(Items.TRIDENT));
+	}
+
+	public boolean command(ServerboundPlayerCommandPacket p) {
+		return switch (p.getAction()) {
+			case START_SPRINTING -> sprintCommand(true);
+			case STOP_SPRINTING -> sprintCommand(false);
+			case START_FALL_FLYING -> {
+				lateStage();
+				yield movement.startFallFlying();
+			}
+			case START_RIDING_JUMP, STOP_RIDING_JUMP -> {
+				lateStage();
+				yield false;
+			}
+			default -> false;
+		};
+	}
+
+	private double tabTokens = 30;
+	private long tabTime = System.nanoTime();
+
+	/** Tab completion: extra requests past the limit are quietly dropped. */
+	public boolean tabComplete() {
+		int rate = AntiCheat.config.tabCompletesPerSecond;
+		long now = System.nanoTime();
+		tabTokens = Math.min(rate * 3.0, tabTokens + rate * (now - tabTime) / 1e9);
+		tabTime = now;
+		if (tabTokens >= 1) {
+			tabTokens--;
+			return false;
+		}
+		return !AntiCheat.config.silent && !exempt();
+	}
+
+	/** Puts the player back where they should be. Keeps their rotation. */
+	/** Setbacks sent so far (the self test skips those moves when it measures how far a cheat got). */
+	public int setbacks;
+
+	public void setback(Vec3 pos, Vec3 velocity, String why) {
+		setbacks++;
+		note("setback (" + why + ") to " + String.format(Locale.ROOT, "%.4f %.4f %.4f", pos.x, pos.y, pos.z));
+		conn.teleport(new PositionMoveRotation(pos, velocity, 0, 0), Relative.ROTATION);
+		// note the teleport now, like the moment it's sent, so the moves still on their way count as before it
+		if (handler != null) handler.catchUp();
+	}
+}

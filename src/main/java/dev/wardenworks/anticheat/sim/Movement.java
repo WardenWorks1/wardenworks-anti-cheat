@@ -1,0 +1,1982 @@
+package dev.wardenworks.anticheat.sim;
+
+import dev.wardenworks.anticheat.core.AcPlayer;
+import dev.wardenworks.anticheat.core.AntiCheat;
+import dev.wardenworks.anticheat.core.Check;
+import dev.wardenworks.anticheat.core.Known;
+import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntList;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.function.Consumer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
+import net.minecraft.network.protocol.game.ClientboundPlayerAbilitiesPacket;
+import net.minecraft.network.protocol.game.ClientboundRemoveMobEffectPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
+import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
+import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
+import net.minecraft.network.protocol.game.ClientboundUpdateMobEffectPacket;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket;
+import net.minecraft.network.syncher.SynchedEntityData;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.Mth;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.decoration.ArmorStand;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.PositionMoveRotation;
+import net.minecraft.world.entity.player.Abilities;
+import net.minecraft.world.entity.player.Input;
+import net.minecraft.world.entity.projectile.FireworkRocketEntity;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.enchantment.EnchantmentHelper;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * Movement checks. Each client tick we step a copy of the player ({@link SimPlayer}) with vanilla's movement code
+ * and the keys the client says it pressed, and compare with where it says it went. Things we can't know exactly
+ * (when a knockback arrived, item use, rockets, a hit slowing you) are tried both ways and the closest wins. Only a
+ * client that ends up somewhere no legit tick could take it gets set back.
+ */
+public final class Movement {
+	/** A real match is exact (same code, same numbers). This is just float noise. */
+	static final double MATCH = 1e-4;
+	/** The vanilla client doesn't send a position until it moved this far. */
+	static final double UNSENT = 2.0E-4;
+	/** Blocks of movement past what's possible before a setback. */
+	static final double SETBACK_AT = 0.03;
+	/** Caught again within this many client ticks: back to the same spot as last time, not just one tick back. */
+	static final int REPEAT_TICKS = 60;
+	/** How old and how far a saved spot can be and still be used for a setback. */
+	static final int SAFE_AGE = 200;
+	static final double SAFE_DIST = 10;
+	/** Advantage forgiven per tick, so tiny leftovers never add up. */
+	static final double DECAY = 0.002;
+	static final int MAX_GUESSES = 48;
+	/** Other states we keep when we can't tell yet which packets the client had (they all matched it exactly). */
+	static final int MAX_ALTS = 3;
+	/** Ticks after starting fresh, while we learn the client's speed. */
+	static final int WARMUP = 5;
+	/**
+	 * After those, until the client answers the ping sent when we started fresh, misses still get some slack, but only
+	 * this many blocks of it in all. A client that holds its answer back (or lags a lot) can't use the wait to fly off.
+	 */
+	static final double WARM_WAIT_SLACK = 1.0;
+
+	private record Event(int seq, int stamp, boolean push, Consumer<SimPlayer> apply, String what) {
+	}
+
+	private final AcPlayer ac;
+	private @Nullable SimPlayer sim;
+	private final SimPlayer.State base = new SimPlayer.State();
+	private final SimPlayer.Plan plan = new SimPlayer.Plan();
+	private final ArrayDeque<Event> events = new ArrayDeque<>();
+	/** Packets at the front of the queue that are already in our copy (only while an alternative still lacks them). */
+	private int used;
+	private SimPlayer.State[] alts = new SimPlayer.State[MAX_ALTS + 1], nextAlts = new SimPlayer.State[MAX_ALTS + 1];
+	private int[] altUsed = new int[MAX_ALTS + 1], nextK = new int[MAX_ALTS + 1], nextH = new int[MAX_ALTS + 1];
+	/** How each exact state of this tick was run, to run it again from the other slime phase. */
+	private final int[] nextB = new int[MAX_ALTS + 1], nextJd = new int[MAX_ALTS + 1];
+	private final boolean[] nextAtk = new boolean[MAX_ALTS + 1], nextUse = new boolean[MAX_ALTS + 1];
+	private final SimPlayer.Fly[] nextFly = new SimPlayer.Fly[MAX_ALTS + 1];
+	private final SimPlayer.State phaseTmp = new SimPlayer.State();
+	private long phaseFlipTick = -1000;
+	/** How the state we went on with this tick was run. */
+	private int pFrom, pB, pJd;
+	private boolean pAtk, pUse;
+	private SimPlayer.Fly pFly = SimPlayer.Fly.NONE;
+	private int altCount;
+	private int seq;
+	private final Int2IntOpenHashMap teleportSeq = new Int2IntOpenHashMap();
+	private final Known<Integer> food;
+	private final VehicleCheck vehicles;
+
+	private Input input = Input.EMPTY, prevInput = Input.EMPTY;
+	private float yaw, pitch;
+	/** Where the client last said it was, and where its own "last sent position" is (not moved by teleports). */
+	private Vec3 lastSent;
+	private @Nullable Vec3 clientLast;
+	/** This tick's packet said it's on the ground. Stayed put: it had no position in it. */
+	private boolean saysGround, stayedPut;
+	private long groundSeenTick;
+	private double airFromY;
+	private boolean predicting, needsReset = true, fresh = true;
+	/** We lost track of the client's jump timer (it isn't on the server's copy, and a setback can put us out of step). */
+	private boolean jumpUnsure = true;
+	/** Ticks in a row it said it was in the air while surely standing on the ground. */
+	private int airLies;
+	private static final int[] JUMP_KEEP = {-1}, JUMP_EITHER = {0, 2};
+	private String followWhy = "starting";
+	private int warmup;
+	private double warmWaitSpent;
+	/** Stamp when we last started fresh: packets sent before it may still be on the way, so we stay lenient. */
+	private int resetStamp;
+	private double advantage;
+	private int rideStamp = -1, riddenVehicle = -1;
+	private long riptideUntil = -1;
+	/** Rockets pulling this player: id to {added stamp, removed stamp or -1}. */
+	private final Int2ObjectOpenHashMap<int[]> rockets = new Int2ObjectOpenHashMap<>();
+	/** Pongs we had at the end of the last client tick. A rocket pulls at the end of the tick the client got it in. */
+	private int prevConfirmed;
+	/** Item use: client tick it started, how long it lasts. */
+	private long useStart = -1;
+	private int useLength;
+	private long lastUsing = -100;
+	/** The last "not using an item" we sent about the player itself, and the first "using" since this use started. */
+	private int notUsingStamp = -1, usingStamp = -1;
+	/** The newest hand item sent (see handItemSent), its stamp while on its way, and the client tick it surely got there. */
+	private final ItemStack[] handSent = {ItemStack.EMPTY, ItemStack.EMPTY};
+	private final int[] handStamp = {-1, -1};
+	private final long[] handGotTick = {Long.MIN_VALUE, Long.MIN_VALUE};
+	private boolean staleNotUsing;
+	private ItemStack useStack = ItemStack.EMPTY;
+	private final ArrayDeque<Vec3> history = new ArrayDeque<>();
+	private boolean sprintFlagged;
+	/** The last spot with nothing unexplained, and the last such spot standing on something. Setbacks go there. */
+	private @Nullable Vec3 safePos, groundPos, anchorPos;
+	private Vec3 safeDelta = Vec3.ZERO, groundDelta = Vec3.ZERO, anchorDelta = Vec3.ZERO;
+	private long safeTick, groundTick, anchorUntil;
+	private @Nullable Vec3 setbackTo;
+	/** Last tick matched exactly with nothing allowed for, so its wall bump is the client's too. */
+	private boolean trustCollision;
+	/** For the tests: the most a check got past the allowance without a flag, and on how many ticks. */
+	public double maxExcess;
+	public long excessTicks;
+	/** For the tests: nanoseconds spent in the movement check. */
+	public long nanos;
+	/** For the tests: ticks spent following (not checked), and why last. */
+	public long followTicks;
+	public String followNote = "";
+	/** Only the self test turns this on. */
+	public static boolean testNotes;
+	/** For the tests: why some ticks that didn't match got let through. */
+	public final java.util.List<String> allowNotes = new java.util.ArrayList<>();
+
+	// this client tick
+	private boolean gAttackSprint, gGlide, gSprintStart, gRelease, gSlot;
+	private @Nullable Boolean gFly;
+
+	/** Client ticks we compared, and how many matched exactly. */
+	public long checkedTicks, exactTicks;
+
+	// for /anticheat info
+	private double lastOffset;
+	private int lastGuesses;
+	private String lastNote = "";
+	private @Nullable Guess lastGuess;
+	private double lastAllow;
+
+	private record Guess(Input keys, boolean sprinting, int k, int total, int must, int can, int alts, int rockets, int boostMin, int boostMax,
+			double fromY, double fromVy, boolean fromGround, double y, double vy, boolean ground, double speed,
+			Map<net.minecraft.core.Holder<net.minecraft.world.effect.MobEffect>, net.minecraft.world.effect.MobEffectInstance> effects) {
+		String text() {
+			StringBuilder e = new StringBuilder();
+			for (var m : effects.values()) e.append(e.isEmpty() ? "" : ", ").append(m.getEffect().unwrapKey().map(dev.wardenworks.anticheat.platform.V::path).orElse("?")).append(' ').append(m.getAmplifier() + 1);
+			return String.format(Locale.ROOT,
+					"keys %s%s, packets %d of %d (sure %d, maybe %d), %d other guesses, rockets %d (%d-%d), y %.4f vy %.4f%s to y %.4f vy %.4f%s, speed %.4f, effects %s",
+					Movement.keys(keys), sprinting ? " sprinting" : "", k, total, must, can, alts, rockets, boostMin, boostMax, fromY, fromVy,
+					fromGround ? " (ground)" : "", y, vy, ground ? " (ground)" : "", speed, e.isEmpty() ? "none" : e);
+		}
+	}
+
+	public Movement(AcPlayer ac) {
+		this.ac = ac;
+		ServerPlayer p = ac.player();
+		yaw = p.getYRot();
+		pitch = p.getXRot();
+		lastSent = p.position();
+		food = new Known<>(p.getFoodData().getFoodLevel());
+		vehicles = new VehicleCheck(ac);
+	}
+
+	// ------------------------------------------------------------ client packets
+
+	/** A movement packet. Returns true to drop it (a setback was sent instead). */
+	public boolean move(ServerboundMovePlayerPacket p, boolean echo) {
+		if (echo) {
+			// the answer to a teleport or turn: no tick, just where it is now
+			yaw = p.getYRot(yaw);
+			pitch = p.getXRot(pitch);
+			if (p.hasPosition()) {
+				lastSent = new Vec3(p.getX(0), p.getY(0), p.getZ(0));
+				// the client is at the teleport now; a riptide follow measures from here, not from before it
+				clientLast = lastSent;
+				ripMax = -1;
+				if (sim != null && !needsReset) sim.setPos(lastSent);
+			}
+			if (sim != null) {
+				sim.setYRot(yaw);
+				sim.setXRot(pitch);
+			}
+			return false;
+		}
+		// No rotation in a tick's packet means it's the same as the last one a tick sent (LocalPlayer.yRotLast).
+		// A teleport answer doesn't count: the client sends its rotation then but doesn't remember it as sent, so
+		// turning back to where it was before the teleport sends nothing.
+		if (!p.hasRotation() && sentKnown) {
+			yaw = sentYaw;
+			pitch = sentPitch;
+		}
+		yaw = p.getYRot(yaw);
+		pitch = p.getXRot(pitch);
+		if (p.hasRotation()) {
+			sentYaw = yaw;
+			sentPitch = pitch;
+			sentKnown = true;
+		}
+		// The head yaw the client picked with: Player.aiStep copies the yaw to the head every tick, and the pick
+		// (Minecraft.tick, before the player ticks) uses the head with a spear (AttackRange.getClosesetHit).
+		float head = tickYawKnown ? tickYaw : yaw;
+		tickYaw = yaw;
+		tickYawKnown = true;
+		ac.combat.rotation(yaw, pitch, head);
+		ac.blocks.rotation(yaw, pitch, head);
+		Vec3 claimed = p.hasPosition() ? new Vec3(p.getX(0), p.getY(0), p.getZ(0)) : null;
+		return tick(claimed, p);
+	}
+
+	public void afterMove(ServerboundMovePlayerPacket p) {
+		// what vanilla took from the packet (or its own correction), before the server tick runs the player's own
+		// physics, which can't see the blocks the client doesn't have yet
+		groundAfterMove = ac.player().onGround();
+		groundKnown = true;
+	}
+
+	private boolean groundAfterMove, groundKnown;
+
+	/**
+	 * Puts back the ground state the client's last movement packet left, for digging. The server ticks the player's
+	 * physics too, and right after it breaks a block the client hasn't heard about yet it has the player falling into
+	 * that hole, while the client still stands. Digging speed is 5 times slower in the air, so the server would then
+	 * disagree on a block the client broke right away.
+	 */
+	public void restoreGround() {
+		if (groundKnown && !riding()) ac.player().setOnGround(groundAfterMove);
+	}
+
+	/** A client tick ended without a movement packet: it moved less than {@link #UNSENT} and didn't turn. */
+	public void tickWithoutMove() {
+		if (sentKnown) {
+			yaw = sentYaw;
+			pitch = sentPitch;
+		}
+		tick(null, null);
+	}
+
+	public void input(Input in) {
+		input = in;
+	}
+
+	public Input input() {
+		return input;
+	}
+
+	/** The client toggled flying (double jump) or landed. Returns true to drop. */
+	public boolean flyingPacket(boolean flying) {
+		gFly = flying;
+		if (flying && !ac.abilities.maybe(a -> a.mayfly()) && !ac.mightBeSpectator()) {
+			ac.flag(Check.BADPACKETS, "Fake Flying", 1, "said it started flying but isn't allowed to fly");
+		}
+		return false;
+	}
+
+	public boolean startFallFlying() {
+		gGlide = true;
+		return false;
+	}
+
+	/**
+	 * Returns true to drop it. A sprint start the vanilla client can't make (blind, too hungry) never reaches the
+	 * server, so the server never gives the sprint speed; our copy then moves at walking speed and the extra speed
+	 * gets put back.
+	 */
+	public boolean sprintCommand(boolean start) {
+		if (!start) return false;
+		gSprintStart = true;
+		String why = cantSprint();
+		return why != null && ac.flag(Check.SPRINT, why.equals("blind") ? "Blind Sprint" : "Hungry Sprint", 1, "started sprinting while " + why);
+	}
+
+	private @Nullable String cantSprint() {
+		if (riding() || ac.mightBeSpectator()) return null;
+		if (food.surely(f -> f <= 6) && !ac.abilities.maybe(a -> a.mayfly())) return "too hungry";
+		if (predicting && sim != null && warmup == 0 && sim.hasEffect(MobEffects.BLINDNESS) && !hasPending()) return "blind";
+		return null;
+	}
+
+	public boolean vehicleMove(ServerboundMoveVehiclePacket p) {
+		return vehicles.move(p);
+	}
+
+	/** The server moved or pushed some entity: if it's our vehicle, its next moves are unsure for a bit. */
+	public void entityNudged(int id) {
+		vehicles.nudged(id);
+	}
+
+	public void vehicleCorrected() {
+		Entity v = ac.player().getRootVehicle();
+		if (v != ac.player()) vehicles.nudged(v.getId());
+	}
+
+	/** A hit this tick. A sprinting hit on something the client thinks it hurt slows it and stops its sprint. */
+	public void attacked(boolean canSlow) {
+		if (ac.clientSprinting && canSlow) gAttackSprint = true;
+		attackTick = ac.clientTicks;
+	}
+
+	/**
+	 * Riptide: the farthest this tick's move can go (-1 when we can't tell), the strength of a throw this tick, and
+	 * pushes we sent since last tick. A throw adds its strength (and 1.2 up from the ground); after that only gravity
+	 * and swimming can add a little.
+	 */
+	private double ripMax = -1, ripThrow, ripKnock, lastMoveLength;
+
+	/** Checks a riptide move against what the throw allows. True if it went too far (set back). */
+	private boolean riptideBound(@Nullable Vec3 claimed) {
+		ServerPlayer pl = ac.player();
+		double thrown = ripThrow, knock = ripKnock;
+		ripThrow = 0;
+		ripKnock = 0;
+		if (claimed == null || clientLast == null) return false;
+		double d = claimed.distanceTo(clientLast);
+		if (pl.isFallFlying() || !rockets.isEmpty() || pl.hasEffect(MobEffects.LEVITATION) || ac.awaitingTeleport()
+				|| pl.level().getBlockStates(pl.getBoundingBox().inflate(1.0)).anyMatch(st -> st.is(Blocks.BUBBLE_COLUMN))) {
+			ripMax = -1;
+			return false;
+		}
+		double max = thrown > 0 ? lastMoveLength + thrown + 1.4 : ripMax;
+		if (max < 0) {
+			ripMax = d + 0.15;
+			return false;
+		}
+		max += knock;
+		if (d > max + 0.02 && ac.flag(Check.SPEED, "Trident Boost", Math.min(5, 1 + d - max),
+				String.format(Locale.ROOT, "riptide went %.2f blocks in a tick, max %.2f", d, max)) && AntiCheat.config.setbacks) {
+			// standing still after this: room for a sprint jump from a standstill, but not for another boost
+			ripMax = 0.7;
+			setback(clientLast, Vec3.ZERO, "trident boost");
+			return true;
+		}
+		ripMax = Math.min(d, max) + 0.15;
+		return false;
+	}
+
+	/** Client tick of the last hit, to name little fake hops around it (Criticals). */
+	private long attackTick = -100;
+
+	public void slotChanged() {
+		gSlot = true;
+	}
+
+	/** The client let go of an item (bow, food, trident...). */
+	public void released() {
+		gRelease = true;
+		ServerPlayer p = ac.player();
+		float strength = p.isUsingItem() ? EnchantmentHelper.getTridentSpinAttackStrength(p.getUseItem(), p) : 0;
+		if (strength > 0) {
+			// riptide: the client throws itself; we follow until it lands, but it can't go faster than the throw allows
+			riptideUntil = ac.clientTicks + 60;
+			ripThrow = strength;
+		}
+	}
+
+	/** Vanilla handled an item use: note when the server (and so the client) started using. */
+	public void afterUse() {
+		ServerPlayer p = ac.player();
+		if (p.isUsingItem() && p.getTicksUsingItem() == 0) {
+			// the client may still get the "not using" from the last use after it started this one
+			staleNotUsing = notUsingStamp >= 0 && ac.lag.confirmed() - notUsingStamp <= 0;
+			usingStamp = -1;
+			useStart = ac.clientTicks;
+			useLength = p.getUseItem().getUseDuration(p);
+			useStack = p.getUseItem();
+		}
+	}
+
+	// ------------------------------------------------------------ what we send
+
+	public void teleportSent(AcPlayer.Teleport t) {
+		teleportSeq.put(t.id(), seq++);
+	}
+
+	public void teleportAccepted(AcPlayer.Teleport t) {
+		ghostOn = false;
+		ncTick = Long.MIN_VALUE;
+		int tseq = teleportSeq.containsKey(t.id()) ? teleportSeq.remove(t.id()) : Integer.MAX_VALUE;
+		advantage = 0;
+		altCount = 0;
+		if (sim == null || needsReset) {
+			clearEvents();
+			return;
+		}
+		// everything sent before the teleport is on the client now, in order
+		int skip = used;
+		while (!events.isEmpty() && events.peek().seq < tseq) {
+			Event e = events.poll();
+			if (skip > 0) skip--;
+			else e.apply.accept(sim);
+		}
+		used = skip;
+		PositionMoveRotation now = new PositionMoveRotation(sim.position(), sim.getDeltaMovement(), sim.getYRot(), sim.getXRot());
+		PositionMoveRotation r = PositionMoveRotation.calculateAbsolute(now, t.change(), t.relatives());
+		sim.setPos(r.position());
+		sim.setDeltaMovement(r.deltaMovement());
+		sim.setYRot(r.yRot());
+		sim.setXRot(r.xRot());
+		sim.setOldPosAndRot();
+		yaw = sim.getYRot();
+		pitch = sim.getXRot();
+		lastSent = r.position();
+		if (setbackTo == null || setbackTo.distanceToSqr(r.position()) > 1e-8) forgetSafe();
+	}
+
+	/** Old spots mean nothing after a teleport, respawn or world change. */
+	private void forgetSafe() {
+		safePos = groundPos = anchorPos = lastFallPos = null;
+		anchorUntil = 0;
+	}
+
+	public void velocitySent(Vec3 v, boolean explosion) {
+		// a riptide throw can't go faster than it was going, plus any push like this one
+		ripKnock += v.length();
+		add(true, s -> {
+			if (explosion) s.addDeltaMovement(v);
+			//#if MC >= 1.21.9
+			else s.lerpMotion(v);
+			//#else
+			else s.lerpMotion(v.x, v.y, v.z);
+			//#endif
+		}, String.format(Locale.ROOT, "%s %.3f %.3f %.3f", explosion ? "push" : "motion", v.x, v.y, v.z));
+	}
+
+	public void abilitiesSent(ClientboundPlayerAbilitiesPacket a) {
+		add(false, s -> {
+			Abilities ab = s.getAbilities();
+			ab.flying = a.isFlying();
+			ab.instabuild = a.canInstabuild();
+			ab.invulnerable = a.isInvulnerable();
+			ab.mayfly = a.canFly();
+			ab.setFlyingSpeed(a.getFlyingSpeed());
+			ab.setWalkingSpeed(a.getWalkingSpeed());
+		}, "abilities");
+	}
+
+	public void attributesSent(ClientboundUpdateAttributesPacket u) {
+		List<ClientboundUpdateAttributesPacket.AttributeSnapshot> list = List.copyOf(u.getValues());
+		String what = "attributes";
+		for (var a : list) {
+			if (a.attribute().equals(net.minecraft.world.entity.ai.attributes.Attributes.MOVEMENT_SPEED))
+				what = "speed attribute, " + a.modifiers().size() + " modifiers" + (a.modifiers().stream().anyMatch(m -> m.id().getPath().contains("sprint")) ? " (sprint)" : "");
+		}
+		add(false, s -> {
+			for (var a : list) s.applyAttribute(a.attribute(), a.base(), a.modifiers());
+		}, what);
+		ac.combat.attributesSent();
+	}
+
+	public void effectSent(ClientboundUpdateMobEffectPacket e) {
+		MobEffectInstance m = new MobEffectInstance(e.getEffect(), e.getEffectDurationTicks(), e.getEffectAmplifier());
+		add(false, s -> s.effects.put(m.getEffect(), m), "effect");
+	}
+
+	public void effectRemoved(ClientboundRemoveMobEffectPacket e) {
+		add(false, s -> s.effects.remove(e.effect()), "effect gone");
+	}
+
+	/** Our own entity data: only the flags, pose and item use matter for movement. */
+	public void dataSent(ClientboundSetEntityDataPacket d) {
+		ArrayList<SynchedEntityData.DataValue<?>> keep = new ArrayList<>(2);
+		for (SynchedEntityData.DataValue<?> v : d.packedItems()) {
+			if (v.id() == SimPlayer.FLAGS_ID || v.id() == SimPlayer.POSE_ID || v.id() == SimPlayer.LIVING_FLAGS_ID) keep.add(v);
+			if (v.id() == SimPlayer.LIVING_FLAGS_ID && v.value() instanceof Byte b) {
+				if ((b & 1) == 0) notUsingStamp = ac.lag.stamp();
+				else if (usingStamp < 0) usingStamp = ac.lag.stamp();
+			}
+		}
+		if (keep.isEmpty()) return;
+		String what = "data";
+		for (var v : keep) if (v.id() == SimPlayer.FLAGS_ID && v.value() instanceof Byte b) what = (b & 8) != 0 ? "sprint flag on" : "sprint flag off";
+		add(false, s -> s.getEntityData().assignValues(keep), what);
+	}
+
+	private void add(boolean push, Consumer<SimPlayer> apply, String what) {
+		motionStamp = ac.lag.stamp();
+		events.add(new Event(seq++, ac.lag.stamp(), push, apply, what));
+		if (events.size() > 256) {
+			// the client stopped answering pings; start over when it does
+			clearEvents();
+			needsReset = true;
+		}
+	}
+
+	/** Forgets the packets the client surely has, for when we start fresh from the server's state. */
+	private void dropReceived() {
+		int confirmed = ac.lag.confirmed();
+		while (!events.isEmpty() && confirmed - events.peek().stamp > 0) events.poll();
+		used = 0;
+		altCount = 0;
+	}
+
+	private void clearEvents() {
+		events.clear();
+		used = 0;
+		altCount = 0;
+	}
+
+	public void passengersSent(ClientboundSetPassengersPacket p) {
+		int self = ac.player().getId();
+		boolean riding = false;
+		for (int id : p.getPassengers()) riding |= id == self;
+		if (riding) {
+			riddenVehicle = p.getVehicle();
+			rideStamp = ac.lag.stamp();
+		} else if (p.getVehicle() == riddenVehicle) {
+			riddenVehicle = -1;
+			rideStamp = ac.lag.stamp();
+		}
+	}
+
+	public void rocketSent(int id) {
+		ServerPlayer p = ac.player();
+		if (p.level().getEntity(id) instanceof FireworkRocketEntity r && dev.wardenworks.anticheat.platform.Priv.attachedTo(r) == p) {
+			rockets.put(id, new int[] {ac.lag.stamp(), -1});
+		}
+	}
+
+	public void removed(IntList ids) {
+		if (rockets.isEmpty()) return;
+		for (int i = 0; i < ids.size(); i++) {
+			int[] r = rockets.get(ids.getInt(i));
+			if (r != null && r[1] < 0) r[1] = ac.lag.stamp();
+		}
+	}
+
+	public void healthSent(int foodLevel) {
+		food.sent(foodLevel, ac.lag.stamp());
+	}
+
+	public void weatherSent() {
+	}
+
+	/** The timer check caught extra ticks: put the player back where it was a bit ago. */
+	/**
+	 * Too many ticks: undo this one. Back to where the last tick started (or the spot from the last setback if it
+	 * keeps going), standing still. While our setback is on its way its moves are ignored anyway.
+	 */
+	public void timerFailed() {
+		if (!predicting || !AntiCheat.config.setbacks || sim == null || ac.awaitingTeleport()) return;
+		Vec3 back = tickStart != null ? tickStart : sim.position();
+		punish(back, Vec3.ZERO, sim.position(), "too many ticks", true);
+	}
+
+	/** Where the last checked tick started. */
+	private @Nullable Vec3 tickStart;
+
+	public void loaded() {
+	}
+
+	public void respawned() {
+		needsReset = true;
+		fresh = true;
+		clearEvents();
+		rockets.clear();
+		clientLast = null;
+		history.clear();
+		forgetSafe();
+	}
+
+	public void left() {
+		sim = null;
+		needsReset = true;
+		fresh = true;
+		clearEvents();
+	}
+
+	public void confirmed(int confirmed) {
+		food.settle(confirmed);
+		if (rideStamp >= 0 && ac.lag.has(rideStamp)) rideStamp = -1;
+		for (int h = 0; h < 2; h++) {
+			if (handStamp[h] >= 0 && ac.lag.has(handStamp[h])) {
+				handStamp[h] = -1;
+				handGotTick[h] = ac.clientTicks;
+			}
+		}
+	}
+
+	/**
+	 * An item for a hand the client holds went out (a slot packet). If it isn't the item being used, the client drops
+	 * the use when it gets there (LivingEntity.updatingUsingItem), and sends nothing about it.
+	 */
+	public void handItemSent(net.minecraft.world.InteractionHand hand, ItemStack item) {
+		int h = hand.ordinal();
+		// with more than one on its way, keep one that differs: the client may drop the use on any of them
+		if (handStamp[h] < 0 || ItemStack.isSameItem(handSent[h], useStack)) handSent[h] = item;
+		handStamp[h] = ac.lag.stamp();
+		handGotTick[h] = Long.MAX_VALUE;
+	}
+
+	/** The client may have dropped this use: a different item got (or is getting) to that hand since it started. */
+	public boolean useMaybeDropped() {
+		int h = ac.player().getUsedItemHand().ordinal();
+		return (handStamp[h] >= 0 || handGotTick[h] >= useStart) && !ItemStack.isSameItem(handSent[h], useStack);
+	}
+
+	public void endServerTick() {
+	}
+
+	// ------------------------------------------------------------ state for other checks
+
+	public boolean riding() {
+		return ac.player().isPassenger() || rideStamp >= 0 || riddenVehicle >= 0;
+	}
+
+	/** True while we can't vouch for the player's position (reach checks wait then). */
+	public boolean following() {
+		return ac.awaitingTeleport() || riding() || !ac.clientLoaded;
+	}
+
+	/** The rotation the client's last tick packet sent (LocalPlayer.yRotLast), once we know it. */
+	private float sentYaw, sentPitch;
+	/** The yaw at the end of the client's last tick (a teleport turns the body, not the head, until it ticks). */
+	private float tickYaw;
+	private boolean tickYawKnown;
+	private boolean sentKnown;
+
+	/** A new client player (join, respawn, other world): we don't know what it last sent. */
+	public void newClientPlayer() {
+		sentKnown = false;
+		groundKnown = false;
+	}
+
+	/** The spot of the client's last movement packet, whether the server took it or not. */
+	public Vec3 lastSpot() {
+		return lastSent;
+	}
+
+	/** The rotation the client has now, as far as we know. */
+	public float lastYaw() {
+		return yaw;
+	}
+
+	public float lastPitch() {
+		return pitch;
+	}
+
+	public String describe() {
+		String s = predicting ? "predicting" : "following (" + followWhy + ")";
+		s += String.format(Locale.ROOT, ", last offset %.5f, advantage %.3f, guesses %d", lastOffset, advantage, lastGuesses);
+		if (warmup > 0) s += ", warming up";
+		if (!lastNote.isEmpty()) s += ", " + lastNote;
+		else if (lastAllow > 0) s += String.format(Locale.ROOT, ", allowing %.2f", lastAllow);
+		if (lastGuess != null) s += ", " + lastGuess.text();
+		return s + mobsNear() + trailText();
+	}
+
+	private final double[][] trail = new double[6][14];
+	private final String[] trailEvents = new String[6];
+	private String queueNow = "";
+	private int trailAt;
+
+	private String trailText() {
+		StringBuilder b = new StringBuilder(", before:");
+		for (int i = 0; i < trail.length; i++) {
+			double[] t = trail[(trailAt + i) % trail.length];
+			if (t[0] == 0) continue;
+			String q = trailEvents[(trailAt + i) % trail.length];
+			b.append(String.format(Locale.ROOT, " [t%d off %.4f went %.4f %.4f guessed %.4f %.4f yaw %.1f speed %.3f%s packets %d/%d sure %d maybe %d alts %d%s]", (long) t[0], t[1],
+					t[9], t[10], t[11], t[12], t[13], t[2], t[3] > 0 ? " spr" : "", (int) t[4], (int) t[5], (int) t[6], (int) t[7], (int) t[8], q == null ? "" : q));
+		}
+		return b.toString();
+	}
+
+	/** Mobs close enough to push: how far the box we have and the box the client may see are from the player. */
+	private String mobsNear() {
+		ServerPlayer pl = ac.player();
+		AABB me = sim != null ? sim.getBoundingBox() : pl.getBoundingBox();
+		StringBuilder b = new StringBuilder();
+		for (Entity e : pl.level().getEntities(pl, me.inflate(2.0), e -> e instanceof LivingEntity && !e.isSpectator())) {
+			AABB seen = ac.entities.possibleBox(e.getId(), e.getBbWidth(), e.getBbHeight());
+			b.append(b.isEmpty() ? ", mobs near: " : ", ").append(e.getType().toShortString())
+					.append(String.format(Locale.ROOT, " %.2f", gap(me, e.getBoundingBox())))
+					.append(seen == null ? " (untracked)" : String.format(Locale.ROOT, " (client %.2f)", gap(me, seen)));
+		}
+		if (pushNoteTick == ac.clientTicks) b.append(pushNote);
+		return b.toString();
+	}
+
+	private static double gap(AABB a, AABB b) {
+		double dx = Math.max(0, Math.max(b.minX - a.maxX, a.minX - b.maxX));
+		double dz = Math.max(0, Math.max(b.minZ - a.maxZ, a.minZ - b.maxZ));
+		return Math.sqrt(dx * dx + dz * dz);
+	}
+
+	// ------------------------------------------------------------ the tick
+
+	private boolean tick(@Nullable Vec3 claimed, @Nullable ServerboundMovePlayerPacket p) {
+		long t0 = System.nanoTime();
+		try {
+			return tickInner(claimed, p);
+		} finally {
+			nanos += System.nanoTime() - t0;
+			if (claimed != null) {
+				lastMoveLength = clientLast == null ? 0 : claimed.distanceTo(clientLast);
+				lastSent = claimed;
+				clientLast = claimed;
+			}
+			prevInput = input;
+			prevConfirmed = ac.lag.confirmed();
+			if (!rockets.isEmpty()) rockets.values().removeIf(r -> r[1] >= 0 && prevConfirmed - r[1] > 0);
+			gAttackSprint = gGlide = gSprintStart = gRelease = gSlot = false;
+			gFly = null;
+			ServerPlayer pl = ac.player();
+			if (pl.isUsingItem()) lastUsing = ac.clientTicks;
+			else useStart = -1;
+		}
+	}
+
+	private boolean tickInner(@Nullable Vec3 claimed, @Nullable ServerboundMovePlayerPacket p) {
+		ServerPlayer pl = ac.player();
+		saysGround = p != null && p.isOnGround();
+		stayedPut = p != null && !p.hasPosition();
+		Vec3 target = claimed != null ? claimed : lastSent;
+		// how long it has been up in the air, and from what height (for naming a flag Fly or Speed)
+		if (saysGround || pl.onClimbable() || pl.isInWater() || pl.isInLava() || pl.isFallFlying() || pl.getAbilities().flying || target == null) {
+			groundSeenTick = ac.clientTicks;
+			airFromY = target != null ? target.y : pl.getY();
+		}
+		// The client hasn't got our teleport yet and the server ignores these moves. We still step our copy, so
+		// timers (jump delay, on ground...) stay in sync, but never flag. The accept puts us at the teleport.
+		boolean shadow = ac.awaitingTeleport();
+		String why = followReason(pl, target);
+		if (!shadow && claimed != null && noChunk(pl, claimed, p, why)) return true;
+		if ("riptide".equals(why)) {
+			if (riptideBound(claimed)) return true;
+		} else {
+			ripMax = -1;
+			ripKnock = 0;
+		}
+		if (why != null) {
+			follow(pl, why);
+			return false;
+		}
+		if (sim == null) {
+			sim = new SimPlayer(pl.level(), pl.getGameProfile());
+			needsReset = true;
+		}
+		sim.viewer = pl;
+		if (needsReset) {
+			sim.copyFrom(pl, fresh);
+			// start where the client started this tick, so the first tick shows how fast it's going (starting at
+			// the end and moving again made it look like it stood still, and the jump right after got flagged)
+			sim.setPos(clientLast != null && target != null && clientLast.distanceToSqr(target) < 16 ? clientLast : target);
+			sim.setYRot(yaw);
+			sim.setXRot(pitch);
+			fresh = false;
+			needsReset = false;
+			// The server's state has every packet we sent. Ones the client surely has are done; the rest may
+			// still arrive and set it back a bit (an older speed update), so they stay queued.
+			dropReceived();
+			resetStamp = ac.lag.stamp();
+			warmup = WARMUP;
+			warmWaitSpent = 0;
+			jumpUnsure = true;
+			advantage = 0;
+			history.clear();
+			forgetSafe();
+		}
+		if (!predicting) {
+			predicting = true;
+			followWhy = "";
+		}
+		SimPlayer s = sim;
+		s.moveLevel(dev.wardenworks.anticheat.platform.V.level(pl));
+		s.copyEquipment(pl);
+		s.fitEpoch++;
+
+		// what the client may have received by now
+		int confirmed = ac.lag.confirmed();
+		if (events.isEmpty()) queueNow = "";
+		else {
+			StringBuilder q = new StringBuilder(" queue:");
+			int qi = 0;
+			for (Event ev : events) {
+				if (qi++ >= 6) break;
+				q.append(qi == 1 ? " " : ", ").append(ev.what()).append(confirmed - ev.stamp() > 0 ? " (sure)" : confirmed >= ev.stamp() ? " (maybe)" : "");
+			}
+			queueNow = q.toString();
+		}
+		int must = 0, can = 0, i = 0;
+		boolean pushForced = false;
+		// before the teleport arrives, nothing sent after it can have arrived
+		int limitSeq = shadow ? firstTeleportSeq() : Integer.MAX_VALUE;
+		for (Event e : events) {
+			if (e.seq >= limitSeq) break;
+			if (confirmed - e.stamp > 0) {
+				must = i + 1;
+				pushForced |= e.push;
+			}
+			if (confirmed >= e.stamp) can = i + 1;
+			i++;
+		}
+		can = Math.max(Math.min(can, must + 4), used);
+		int boostMin = 0, boostMax = 0;
+		// A rocket the client got last tick (or before) pulled it at the end of that tick, which is the start of this
+		// one for us. One it got only this tick pulls next tick.
+		for (int[] r : rockets.values()) {
+			boolean removedSurely = r[1] >= 0 && prevConfirmed - r[1] > 0;
+			boolean removedMaybe = r[1] >= 0 && confirmed >= r[1];
+			if (!removedSurely && confirmed >= r[0]) boostMax++;
+			if (!removedMaybe && prevConfirmed - r[0] > 0) boostMin++;
+		}
+		boostMax = Math.min(boostMax, 3);
+		boostMin = Math.min(boostMin, boostMax);
+		boolean[] uses = useOptions(pl);
+		boolean[] attacks = gAttackSprint ? new boolean[] {false, true} : new boolean[] {false};
+		SimPlayer.Fly[] flies = gFly == null ? new SimPlayer.Fly[] {SimPlayer.Fly.NONE}
+				: gFly ? new SimPlayer.Fly[] {SimPlayer.Fly.ON} : new SimPlayer.Fly[] {SimPlayer.Fly.OFF, SimPlayer.Fly.NONE};
+		boolean sprint = sprintFor(s);
+		plan.hungry = food.surely(f -> f <= 6);
+		plan.trustCollision = trustCollision;
+		double allow = allowance(pl, s);
+		if (warmup > 0) allow += warmup == WARMUP ? 4.0 : 0.5;
+
+		s.save(base);
+		// Start from our copy, and from the other states that matched exactly last tick. Each one tries every
+		// number of packets the client may have handled by now, and the other unknowns, until one matches.
+		int starts = 1 + altCount;
+		double bestOff = Double.MAX_VALUE;
+		int bh = 0, bk = Math.max(must, used), bb = boostMin;
+		boolean ba = false, bu = false;
+		SimPlayer.Fly bf = SimPlayer.Fly.NONE;
+		// After starting over or a setback we don't know the client's jump timer (10 ticks between jumps while
+		// holding jump). Until we see it again, a held jump on the ground may or may not go off this tick.
+		int[] jumpDelays = jumpUnsure && input.jump() ? JUMP_EITHER : JUMP_KEEP;
+		int bj = -1;
+		int tried = 0, exacts = 0;
+		boolean lastWasBest = false;
+		outer:
+		for (int h = 0; h < starts; h++) {
+			SimPlayer.State from = h == 0 ? base : alts[h - 1];
+			int fromUsed = h == 0 ? used : altUsed[h - 1];
+			for (int k = can; k >= Math.max(must, fromUsed); k--) {
+				thisK:
+				for (int b = boostMax; b >= boostMin; b--) {
+					for (boolean atk : attacks) {
+						for (boolean use : uses) {
+							for (SimPlayer.Fly fly : flies) {
+							for (int jd : jumpDelays) {
+								if (tried > 0) s.load(from);
+								run(s, fromUsed, k, b, atk, use, fly, sprint, jd);
+								tried++;
+								double off = offset(s, claimed);
+								lastWasBest = off < bestOff;
+								if (lastWasBest) {
+									bestOff = off;
+									bh = h;
+									bk = k;
+									bb = b;
+									ba = atk;
+									bu = use;
+									bf = fly;
+									bj = jd;
+								}
+								if (off <= MATCH) {
+									exacts = keepExact(s, h, k, exacts, b, atk, use, fly, jd);
+									break thisK;
+								}
+								if (tried >= MAX_GUESSES) break outer;
+							}
+							}
+						}
+					}
+				}
+			}
+		}
+		SimPlayer.State bestFrom = bh == 0 ? base : alts[bh - 1];
+		int primaryK = bk;
+		int newAlts = 0;
+		if (exacts > 0) {
+			// several states fit: go on with the one that says ground like the client did (a packet that may or may not
+			// have arrived, like a zero motion, can leave the spot the same and only change that), then the one with
+			// the most packets. The others stay for later ticks.
+			int pi = 0;
+			boolean saidGround = p != null && p.isOnGround();
+			for (int j = 1; j < exacts; j++) {
+				boolean jg = p != null && nextAlts[j].onGround == saidGround, pg = p != null && nextAlts[pi].onGround == saidGround;
+				if (jg != pg ? jg : nextK[j] > nextK[pi]) pi = j;
+			}
+			s.load(nextAlts[pi]);
+			primaryK = nextK[pi];
+			bestFrom = nextH[pi] == 0 ? base : alts[nextH[pi] - 1];
+			pFrom = nextH[pi] == 0 ? used : altUsed[nextH[pi] - 1];
+			pB = nextB[pi];
+			pAtk = nextAtk[pi];
+			pUse = nextUse[pi];
+			pFly = nextFly[pi];
+			pJd = nextJd[pi];
+			SimPlayer.State[] order = new SimPlayer.State[nextAlts.length];
+			int[] ks = new int[nextAlts.length];
+			int n = 0;
+			for (int j = 0; j < exacts && n < MAX_ALTS; j++) {
+				if (j == pi) continue;
+				order[n] = nextAlts[j];
+				ks[n] = nextK[j];
+				n++;
+			}
+			newAlts = n;
+			// the rest stay in the array to be reused
+			for (SimPlayer.State st : nextAlts) {
+				boolean placed = false;
+				for (int q = 0; q < newAlts; q++) placed |= order[q] == st;
+				if (!placed) order[n++] = st;
+			}
+			nextAlts = order;
+			nextK = ks;
+		} else {
+			pFrom = bh == 0 ? used : altUsed[bh - 1];
+			pB = bb;
+			pAtk = ba;
+			pUse = bu;
+			pFly = bf;
+			pJd = bj;
+			if (!lastWasBest) {
+				s.load(bestFrom);
+				run(s, pFrom, bk, bb, ba, bu, bf, sprint, bj);
+			}
+		}
+		// On slime a player standing or walking is on the ground one tick and in the air the next, at the same
+		// height, and which of the two it's in can't be seen from where it is (walking, only the friction differs a
+		// little). When it says the other one, try that (start this tick how we ended it) before calling it a lie or
+		// a miss. Only taken if it lands on the spot it said and says the same, so it never lets anything move
+		// differently than a real player could. At most once a while: a real client is back in step after one, while
+		// one that says ground every tick would get to pick the slipperier half every tick (no slow on slime).
+		if (p != null && !shadow && p.isOnGround() != s.onGround() && s.getY() == bestFrom.y && !s.isInWater() && !s.isInLava()
+				&& !s.onClimbable() && !s.getAbilities().flying && ac.clientTicks - phaseFlipTick >= 20) {
+			s.save(phaseTmp);
+			boolean endGround = s.onGround();
+			double endVy = s.getDeltaMovement().y;
+			s.load(bestFrom);
+			Vec3 d = s.getDeltaMovement();
+			boolean taken = false;
+			if (endGround != bestFrom.onGround && endVy != d.y) {
+				s.setDeltaMovement(d.x, endVy, d.z);
+				s.setOnGround(endGround);
+				run(s, pFrom, primaryK, pB, pAtk, pUse, pFly, sprint, pJd);
+				double off = offset(s, claimed);
+				if (off <= MATCH && s.onGround() == p.isOnGround()) {
+					taken = true;
+					bestOff = Math.min(bestOff, off);
+					phaseFlipTick = ac.clientTicks;
+				}
+			}
+			if (!taken) s.load(phaseTmp);
+		}
+		if (ghostOn && !shadow) {
+			// the legit copy goes on its own way, with the same keys and packets
+			s.save(ghostTmp);
+			s.load(ghost);
+			run(s, bestFrom == base ? used : altUsed[Math.max(0, java.util.Arrays.asList(alts).indexOf(bestFrom))], primaryK, bb, ba, bu, bf, sprint, bj);
+			s.save(ghost);
+			s.load(ghostTmp);
+		}
+		Vec3 before = new Vec3(bestFrom.x, bestFrom.y, bestFrom.z);
+		if (!shadow) tickStart = before;
+		double fromVy = bestFrom.delta.y;
+		boolean fromGround = bestFrom.onGround;
+		// drop the packets every state has now
+		int done = primaryK;
+		for (int j = 0; j < newAlts; j++) done = Math.min(done, nextK[j]);
+		for (int j = 0; j < done; j++) events.poll();
+		used = primaryK - done;
+		SimPlayer.State[] t = alts;
+		alts = nextAlts;
+		nextAlts = t;
+		for (int j = 0; j < newAlts; j++) altUsed[j] = nextK[j] - done;
+		altCount = newAlts;
+
+		Vec3 pred = s.position();
+		if (gFly != null) s.getAbilities().flying = gFly && (s.getAbilities().mayfly || s.isSpectator());
+		lastOffset = bestOff;
+		lastGuesses = tried;
+		// only turned into text when someone asks (/anticheat info, a flag's details): formatting it every tick cost more
+		// than some of the physics
+		lastNote = "";
+		lastAllow = allow;
+		lastGuess = new Guess(input, s.isSprinting(), primaryK, events.size() + done, must, can, altCount, bb, boostMin, boostMax, before.y, fromVy,
+				fromGround, pred.y, s.getDeltaMovement().y, s.onGround(),
+				s.getAttributeValue(net.minecraft.world.entity.ai.attributes.Attributes.MOVEMENT_SPEED), Map.copyOf(s.effects));
+
+		// the last few ticks, for a flag's details (cheap: numbers only, text only when asked)
+		trail[trailAt][0] = ac.clientTicks;
+		trail[trailAt][1] = bestOff;
+		trail[trailAt][2] = lastGuess.speed();
+		trail[trailAt][3] = lastGuess.sprinting() ? 1 : 0;
+		trail[trailAt][4] = primaryK;
+		trail[trailAt][5] = events.size() + done;
+		trail[trailAt][6] = must;
+		trail[trailAt][7] = can;
+		trail[trailAt][8] = altCount;
+		Vec3 went = (claimed != null ? claimed : clientLast != null ? clientLast : pred).subtract(before);
+		trail[trailAt][9] = went.x;
+		trail[trailAt][10] = went.z;
+		trail[trailAt][11] = pred.x - before.x;
+		trail[trailAt][12] = pred.z - before.z;
+		trail[trailAt][13] = yaw;
+		trailEvents[trailAt] = queueNow;
+		trailAt = (trailAt + 1) % trail.length;
+		if (shadow) {
+			// waiting for the teleport: just follow
+			if (bestOff > MATCH) resync(claimed != null ? claimed : clientLast, pred, before, true);
+			lastNote = "waiting for teleport";
+			return false;
+		}
+		// Chunks near it still on their way, but its own move only touched ones it surely has (see followReason). If
+		// the legit move would have reached one, a miss may be the client seeing air there: go along with it.
+		if (chunksNear && bestOff > MATCH && claimed != null && !ac.world.hasChunks(moveArea(pl, before, pred).minmax(moveArea(pl, before, claimed)))) {
+			follow(pl, "chunks loading");
+			return false;
+		}
+		if (fromGround) standTick = ac.clientTicks;
+		boolean exact = bestOff <= MATCH;
+		// letting go of jump zeroes the timer, and a jump sets it to 10: either way we're in step again
+		if (jumpUnsure && exact && (!input.jump() || s.jumpDelay() == 10)) jumpUnsure = false;
+		double excess = exact ? 0 : excess(claimed, pred, bestOff, allow);
+		checkedTicks++;
+		if (exact) exactTicks++;
+		boolean drop = false;
+		boolean waiting = warmup == 1 && !ac.lag.has(resetStamp);
+		if (!exact && waiting && (warmWaitSpent += bestOff) > WARM_WAIT_SLACK) warmup = 0;
+		if (!exact) {
+			if (testNotes && (excess > 0 || allowNotes.size() < 8)) allowNotes.add(String.format(java.util.Locale.ROOT, "t%d off %.4f allow %.2f (side only %.2f) warm %d%s%s", ac.clientTicks, bestOff, allow, allowSide, warmup, excess > 0 ? " OVER" : "", excess > 0 ? ", " + lastGuess.text() : ""));
+			if (allowNotes.size() > 40) allowNotes.remove(8);
+			if (excess > 0) {
+				advantage += excess;
+				excessTicks++;
+				maxExcess = Math.max(maxExcess, excess);
+			}
+			// Going along with the client from here: keep a copy of where it would be if it moved legit, for when
+			// this adds up to a flag. Otherwise a cheat that stays just under the limit for a tick or two (holding
+			// still under levitation, gliding without dropping) gets put back where it held, not where it should be.
+			if (excess > 0 && !ghostOn) {
+				s.save(ghost);
+				ghostOn = true;
+			}
+			if (advantage > SETBACK_AT) {
+				drop = violation(claimed != null ? claimed : clientLast, pred, before, bestOff, pushForced && primaryK >= 1, fromGround);
+			}
+			if (drop) ghostOn = false;
+			else resync(claimed != null ? claimed : clientLast, pred, before, !waiting);
+		} else if (allow == 0 && warmup == 0) {
+			history.add(pred);
+			if (history.size() > 10) history.poll();
+		}
+		advantage = Math.max(0, advantage - DECAY);
+		if (advantage == 0) ghostOn = false;
+		if (warmup > 1 || warmup == 1 && ac.lag.has(resetStamp)) warmup--;
+		trustCollision = exact && allow == 0;
+		if (!drop && warmup == 0 && advantage == 0 && excess <= 0) {
+			safePos = s.position();
+			safeDelta = s.getDeltaMovement();
+			safeTick = ac.clientTicks;
+			if (s.onGround() || s.isInWater() || s.onClimbable()) {
+				groundPos = safePos;
+				groundDelta = safeDelta;
+				groundTick = safeTick;
+			}
+		}
+
+		// The fall damage the server works out comes from this flag. A ground claim resets the fall without damage,
+		// and never claiming ground keeps the fall from ever landing.
+		if (s.fallDistance >= 3) bigFallTick = ac.clientTicks;
+		if (p != null && !drop) {
+			boolean said = p.isOnGround();
+			boolean sure = exact && allow == 0 && warmup == 0;
+			if (sure && said != s.onGround()) {
+				if (said) ac.flag(Check.GROUND, "No Fall", 1, "said it was on the ground in mid-air");
+				// right after a long fall it skips the landing (No Fall); just walking around it skips jump hunger
+				else if (++airLies >= 3) ac.flag(Check.GROUND, ac.extraMoves() && !"Extra Move".equals(ac.extraMoveName()) ? ac.extraMoveName()
+						: ac.clientTicks - attackTick <= 2 ? "Criticals" : ac.clientTicks - bigFallTick <= 40 ? "No Fall" : "Anti Hunger", 1,
+						"said it was in the air while standing on the ground");
+				dev.wardenworks.anticheat.platform.Priv.setOnGround(p, s.onGround());
+			} else if (said && !s.onGround() && target != null && nothingUnder(pl, target) && nothingUnder(pl, before)) {
+				// doesn't need the guess to match, so moving oddly at the same time doesn't get a free landing. Where it
+				// started counts too: vanilla moves down before sideways, so the tick it walks off a ledge it still lands
+				// on the ledge (our copy can miss that right after starting over, when it doesn't know the fall speed yet)
+				ac.flag(Check.GROUND, "No Fall", 1, "said it was on the ground with nothing under it");
+				dev.wardenworks.anticheat.platform.Priv.setOnGround(p, false);
+			}
+			if (!sure || said || !s.onGround()) airLies = 0;
+		}
+		if (gSprintStart && exact && allow == 0 && warmup == 0) checkSprintStart(s);
+		// The server's sprint is what gives the sprint speed (it sends it back in the attributes). A client that
+		// can't sprint lost it on its own end already; one that keeps it is cheating, so the server drops it.
+		// Same for sprinting backwards or sideways: left on, the server would send the sprint speed back to it.
+		if (pl.isSprinting() && (cantSprint() != null || sprintFlagged)) pl.setSprinting(false);
+		return drop;
+	}
+
+	private void run(SimPlayer s, int from, int to, int boosts, boolean attack, boolean using, SimPlayer.Fly fly, boolean sprint, int jumpDelay) {
+		if (jumpDelay >= 0) s.setJumpDelay(jumpDelay);
+		// rockets pull at the end of the client's previous tick, with the rotation it had then
+		for (int j = 0; j < boosts; j++) s.fireworkBoost();
+		// packets the client handled before this tick (this state already has the first "from")
+		int n = 0;
+		for (Event e : this.events) {
+			if (n >= to) break;
+			if (n++ >= from) e.apply.accept(s);
+		}
+		s.setYRot(yaw);
+		s.setXRot(pitch);
+		plan.keys = input;
+		plan.prevKeys = prevInput;
+		plan.sprint = sprint;
+		plan.glide = gGlide;
+		plan.attackSlow = attack;
+		plan.using = using;
+		plan.fly = fly;
+		s.useItem = using ? useStack : ItemStack.EMPTY;
+		s.clientTick(plan);
+	}
+
+	/**
+	 * How far past what we allow. Mobs pushing you only push sideways (Entity.push), so that part of the allowance
+	 * never covers going up or down: someone who ignores knockback next to a mob farm still misses the lift.
+	 */
+	private double excess(@Nullable Vec3 claimed, Vec3 pred, double off, double allow) {
+		// no position in the packet: it says it stayed where it was last
+		Vec3 at = claimed != null ? claimed : clientLast;
+		if (at == null || allowSide <= 0) return off - allow;
+		Vec3 d = at.subtract(pred);
+		double side = pushers.isEmpty() ? Math.max(0, Math.sqrt(d.x * d.x + d.z * d.z) - allow) : pushExcess(d.x, d.z, allow - allowSide);
+		double up = Math.max(0, Math.abs(d.y) - (allow - allowSide));
+		// pushed onto a slab or a stair: a step up, but only onto something it stands on
+		if (up > 0 && d.y > 0 && d.y <= 0.6 + allow - allowSide && sim != null
+				&& !sim.level().noCollision(sim, sim.getBoundingBox().move(d.x, d.y - 0.05, d.z))) up = 0;
+		if (side == 0 && up == 0) return Math.min(0, off - allow);
+		return Math.sqrt(side * side + up * up);
+	}
+
+	/** How far off the client is from this guess. Without a position, it's fine anywhere near its last one. */
+	private double offset(SimPlayer s, @Nullable Vec3 claimed) {
+		if (claimed != null) return s.position().distanceTo(claimed);
+		if (clientLast == null) return 0;
+		return Math.max(0, s.position().distanceTo(clientLast) - UNSENT);
+	}
+
+	/** Our copy was off but within what we allow: move it to the client and fix its speed to match. */
+	/** Goes along with where the client says it is. learn: also take on the speed that miss implies. */
+	private void resync(@Nullable Vec3 target, Vec3 pred, Vec3 before, boolean learn) {
+		if (target == null || sim == null) return;
+		Vec3 dv = target.subtract(pred);
+		Vec3 moved = pred.subtract(before);
+		Vec3 v = sim.getDeltaMovement();
+		double ry = sim.isInWater() ? 0.8 : sim.isInLava() ? 0.5 : 0.98;
+		// climbing set the up speed outright, so a miss in how fast it was going doesn't carry into the next tick
+		// (adding it swung the guess up and down every tick after starting over halfway up a ladder)
+		if (sim.climbSpeedSet()) ry = 0;
+		sim.setPos(target);
+		if (learn) sim.setDeltaMovement(v.x + dv.x * ratio(v.x, moved.x), v.y + dv.y * ry, v.z + dv.z * ratio(v.z, moved.z));
+		// It says it's on the ground and there is something under it, or a block there it may still have (blown up
+		// or broken on the server, the update not there yet). Our copy goes on from the ground too, or the next tick
+		// it would get air speed and air friction and be off (after starting over, or a block vanishing under it).
+		boolean under = saysGround && (!sim.level().noCollision(sim, sim.getBoundingBox().move(0, -0.01, 0))
+				|| ac.world.unsureForSim(sim.getBoundingBox().move(0, -0.5, 0)));
+		if (under && !sim.onGround()) {
+			sim.setOnGround(true);
+			Vec3 w = sim.getDeltaMovement();
+			if (w.y < 0) sim.setDeltaMovement(w.x, -sim.gravity() * 0.98, w.z);
+		}
+		// Standing on something it can't be going up (only a bounce off slime or a bed does that). A move that came
+		// in under the allowance, like a block-high step, mustn't turn into upward speed for the next ticks.
+		if (under && sim.getDeltaMovement().y > 0 && !bouncy(sim)) {
+			Vec3 w = sim.getDeltaMovement();
+			sim.setDeltaMovement(w.x, -sim.gravity() * 0.98, w.z);
+		}
+	}
+
+	private static boolean bouncy(SimPlayer s) {
+		BlockPos below = BlockPos.containing(s.getX(), s.getY() - 0.2, s.getZ());
+		var b = s.level().getBlockState(below).getBlock();
+		return b instanceof net.minecraft.world.level.block.SlimeBlock || b instanceof net.minecraft.world.level.block.BedBlock;
+	}
+
+	private static double ratio(double velocity, double moved) {
+		if (Math.abs(moved) < 1e-3) return 0.91;
+		return Mth.clamp(velocity / moved, 0.0, 1.0);
+	}
+
+	/** Where it would be if it had moved legit, while we go along with small misses that haven't added up yet. */
+	private final SimPlayer.State ghost = new SimPlayer.State(), ghostTmp = new SimPlayer.State();
+	private boolean ghostOn;
+
+	/** Client tick the player last started a tick on the ground. */
+	private long standTick = -100;
+	/** The last movement flag's kind of cheat and when, to name what the same cheat does next. */
+	private String lastType = "";
+	private long lastTypeTick = -100;
+
+	/** A flag that only shows the side effect (stopped short after a setback): named after the cheat just caught. */
+	private String recentType(String fallback) {
+		return ac.clientTicks - lastTypeTick <= 20 && !lastType.isEmpty() ? lastType : fallback;
+	}
+
+	/** The client went somewhere no legit tick could take it. Returns true if the packet should be dropped. */
+	private boolean violation(@Nullable Vec3 target, Vec3 pred, Vec3 before, double off, boolean ignoredPush, boolean fromGround) {
+		advantage = 0;
+		Vec3 dv = target == null ? Vec3.ZERO : target.subtract(pred);
+		double side = Math.sqrt(dv.x * dv.x + dv.z * dv.z);
+		Check c;
+		String type;
+		String detail;
+		boolean fellShort = false;
+		if (target == null) {
+			c = Check.MOVEMENT;
+			type = "Blink";
+			detail = String.format(Locale.ROOT, "stopped sending moves %.3f blocks short of where it should be", off);
+		} else if (ignoredPush) {
+			c = Check.VELOCITY;
+			type = "Anti-Knockback";
+			detail = String.format(Locale.ROOT, "didn't take knockback (%.3f blocks off)", off);
+		} else if (dv.y > 0.01 && dv.y >= side * 0.5) {
+			c = Check.FLY;
+			type = flyType(target, before, fromGround);
+			detail = String.format(Locale.ROOT, "went %.3f blocks higher than it could", dv.y) + (side >= 0.01 ? String.format(Locale.ROOT, " and %.3f sideways", side) : "");
+		} else if (side >= 0.01 && horizontal(target.subtract(before)) < horizontal(pred.subtract(before)) - 0.01) {
+			// went less far than it had to: stopping at an edge without sneaking, or something else holding it back
+			c = Check.MOVEMENT;
+			SimPlayer s = sim;
+			fellShort = true;
+			// (a jump leaves the ground too, so that alone isn't an edge)
+			type = fromGround && s != null && !input.shift() && (atEdge(s, target, pred) || !s.onGround() && !input.jump() && s.getDeltaMovement().y <= 0)
+					? "Safe Walk" : shortType(s);
+			detail = String.format(Locale.ROOT, "stopped %.3f blocks short of where it had to go", side) + (Math.abs(dv.y) >= 0.01 ? String.format(Locale.ROOT, " (%+.3f up)", dv.y) : "");
+		} else if (side >= 0.01) {
+			c = Check.SPEED;
+			boolean airborne = !fromGround && sim != null && !sim.isFallFlying() && !sim.isInWater() && !sim.isInLava() && !sim.onClimbable() && !sim.getAbilities().flying;
+			// in the air and not falling when it had to: hovering while it moves
+			boolean hover = airborne && !saysGround && lastGuess != null && lastGuess.fromVy() < -0.1 && target != null && target.y >= before.y - 0.01;
+			// a burst right after leaving the ground
+			boolean longJump = airborne && lastGuess != null && lastGuess.fromVy() > 0.25 && side > 0.3;
+			// up in the air well past what a jump lasts (12 ticks) and not lower than where it left the ground: flying around
+			boolean flying = airborne && target != null && ac.clientTicks - groundSeenTick >= 20 && target.y >= airFromY - 0.5;
+			// a bit higher too, but it left the ground less than a jump ago: a speed hop, not flying
+			boolean inJump = ac.clientTicks - groundSeenTick <= 12;
+			type = airborne && (dv.y > 0.01 && !inJump || hover || flying) ? "Fly" : longJump ? "Long Jump"
+					: airborne && dv.y > 0.01 && !input.jump() ? "Bhop" : speedType(target, fromGround);
+			detail = String.format(Locale.ROOT, "moved %.3f blocks farther than it could", side) + (Math.abs(dv.y) >= 0.01 ? String.format(Locale.ROOT, " (%+.3f up)", dv.y) : "");
+		} else {
+			c = Check.MOVEMENT;
+			SimPlayer s = sim;
+			type = dv.y < -0.001 ? (s != null && s.hasEffect(MobEffects.LEVITATION) ? "Anti Levitation" : target != null && atSurface(target) ? "Jesus" : fromGround ? "Reverse Step" : "Fast Fall") : recentType("Movement");
+			detail = String.format(Locale.ROOT, "moved %.3f blocks off (%+.3f up)", off, dv.y);
+		}
+		// went up less (or fell less) than it had to without rising: glide, hover, jesus, a slow fall
+		if (c == Check.FLY && target != null && target.y <= before.y + 1e-6) fellShort = true;
+		// didn't go up when it had to (levitation, a bounce, a push up)
+		if (c == Check.MOVEMENT && target != null && dv.y < -0.001 && pred.y > before.y + 1e-6) fellShort = true;
+		// it was caught sprinting in secret lately, and it's faster than walking now: the same thing again
+		// (or holds the sprint key going forward, never said it sprints, and is faster by about what sprinting gives)
+		if ((c == Check.SPEED || c == Check.MOVEMENT && !fellShort) && (ac.clientTicks - ac.hidSprintTick < 600 || input.sprint() && side <= 0.235)
+				&& sim != null && !sim.isSprinting() && !ac.clientSprinting
+				&& forward(input) && (type.equals("Speed") || type.equals("Air Speed") || type.equals("Movement")))
+			type = "Anti Hunger";
+		// right after a flag, a plain Speed/Movement one is the same cheat fighting the setback
+		if (ac.clientTicks - lastTypeTick <= 3 && (type.equals("Speed") || type.equals("Air Speed") || type.equals("Movement") || type.equals("Air Stop")))
+			type = recentType(type);
+		if (target != null && !ignoredPush && phased(dv)) type = "Phase";
+		else if (target != null && off > 3) type = "Click TP";
+		else if (c == Check.FLY && dv.y < 0.6 && side < 0.3 && ac.clientTicks - attackTick <= 2) type = "Criticals";
+		// one of several movements in one tick: named by what they're for
+		if (ac.extraMoves() && !"Extra Move".equals(ac.extraMoveName())) type = ac.extraMoveName();
+		// a tiny hop in place off the ground, nothing in the way: what packet criticals send before the hit
+		else if (c == Check.FLY && "Step".equals(type) && dv.y <= 0.2 && horizontal(target.subtract(before)) < 0.01) type = "Criticals";
+		if (!"Movement".equals(type)) {
+			lastType = type;
+			lastTypeTick = ac.clientTicks;
+		}
+		boolean act = ac.flag(c, type, Math.min(5, 1 + off), detail);
+		if (!act || !AntiCheat.config.setbacks) return false;
+		// Every time, no limit: a limit is a window for cheats.
+		Vec3 legit = pred.distanceTo(before) < 10 ? pred : before;
+		Vec3 legitDelta = sim != null ? sim.getDeltaMovement() : Vec3.ZERO;
+		if ((fellShort || ignoredPush) && !"Phase".equals(type) && !"Click TP".equals(type) && sim != null) {
+			// It went less far than it had to: stopped at an edge without sneaking, didn't take the knockback, or
+			// didn't fall. Going back to a safe spot would hand it what it wanted (a safe spot up in the air keeps
+			// it floating), so it goes where it had to go instead.
+			jumpUnsure = true;
+			if (ghostOn && new Vec3(ghost.x, ghost.y, ghost.z).distanceTo(before) < 10) {
+				// where it would be if it had moved legit since it started holding back
+				sim.load(ghost);
+				legit = sim.position();
+				legitDelta = sim.getDeltaMovement();
+			}
+			// caught holding itself up again soon after: from where it was put last time, it had all the ticks since
+			// to fall (it only gets caught every other tick, so one tick of falling per catch would be half speed)
+			if (lastFallPos != null && ac.clientTicks - lastFallTick <= 20) {
+				Vec3[] fell = fallFor(lastFallPos, lastFallDelta, ac.clientTicks - lastFallTick);
+				if (fell != null && fell[0].y < legit.y - 1e-3 && fell[0].distanceTo(legit) < SAFE_DIST) {
+					legit = fell[0];
+					legitDelta = fell[1];
+				}
+			}
+			lastFallPos = legit;
+			lastFallDelta = legitDelta;
+			lastFallTick = ac.clientTicks;
+			setbackTo = legit;
+			setback(legit, legitDelta, c.name().toLowerCase(Locale.ROOT));
+			sim.setPos(legit);
+			sim.setDeltaMovement(legitDelta);
+			return true;
+		}
+		punish(legit, legitDelta, pred, c.name().toLowerCase(Locale.ROOT), false);
+		return true;
+	}
+
+	// ------------------------------------------------------------ what kind of cheat it looks like
+	// Only names the flag. Whether it's a flag at all was decided by the prediction, so these can't false flag.
+
+	/** Too-high rises from the ground in a row, and when the last one was. */
+	private int riseStreak;
+	private long riseTick = -100;
+
+	private String flyType(Vec3 target, Vec3 before, boolean fromGround) {
+		SimPlayer s = sim;
+		if (s == null) return "Fly";
+		double rise = target.y - before.y;
+		if (s.isFallFlying()) return "Elytra Fly";
+		if (onLiquid(target) || atSurface(target)) return "Jesus";
+		if (s.isInWater() || s.isInLava()) return "Fast Swim";
+		if (s.onClimbable() && rise > 0) return "Fast Climb";
+		if (fromGround && saysGround && rise > 0 && !nothingUnder(ac.player(), target)) return "Step";
+		if ((s.horizontalCollision || !fromGround && againstWall(target)) && rise > 0) return "Spider";
+		if (fromGround) {
+			// put back on the ground and going straight up again every few ticks: that's flying, not jumping
+			riseStreak = ac.clientTicks - riseTick <= 4 ? riseStreak + 1 : 1;
+			riseTick = ac.clientTicks;
+			if (riseStreak >= 3) return "Fly";
+			// off the ground fast without the jump key, lower than a jump: a speed hop (bhop, strafe)
+			if (!input.jump() && rise > 0.2 && rise < 0.41 && horizontal(target.subtract(before)) >= 0.2) return "Bhop";
+			return "High Jump";
+		}
+		// a fresh jump in mid-air rises exactly a jump's worth that tick; anything else going up is flying
+		if (rise > 0.2 && lastGuess != null && lastGuess.fromVy() <= 0.1) return Math.abs(rise - jumpPower(s)) < 0.03 ? "Air Jump" : "Fly";
+		// a jump's worth again while still going up from the last one (Wurst Jetpack: a jump every tick)
+		if (rise > 0.2 && Math.abs(rise - jumpPower(s)) < 0.03) return "Air Jump";
+		// "on the ground, haven't moved" in the middle of a fall (Wurst NoFall sends that besides its real move)
+		if (Math.abs(rise) < 0.03 && stayedPut && saysGround && s.fallDistance > 1) return "No Fall";
+		if (Math.abs(rise) < 0.03) return "Hover";
+		if (rise < 0) return "Glide";
+		// still going up from a jump it took a moment ago: jumping higher than it can
+		if (lastGuess != null && lastGuess.fromVy() > 0 && ac.clientTicks - standTick <= 8) return "High Jump";
+		return "Fly";
+	}
+
+	/** Stopped right where one more step the way it was going would leave the ground, like sneaking does. */
+	private static boolean atEdge(SimPlayer s, Vec3 target, Vec3 pred) {
+		Vec3 rest = new Vec3(pred.x - target.x, 0, pred.z - target.z);
+		if (rest.lengthSqr() < 1e-6) return false;
+		rest = rest.normalize().scale(0.06);
+		AABB at = s.getBoundingBox().move(target.subtract(pred));
+		return s.level().noCollision(s, at.move(rest.x, -s.maxUpStep(), rest.z));
+	}
+
+	/** Went less far sideways than it had to, and it wasn't safe walk. */
+	private String shortType(@Nullable SimPlayer s) {
+		if (s != null && s.isFallFlying()) return "Elytra Fly";
+		if (s != null && (s.isInWater() || s.isInLava())) return "Anti Water Push";
+		if (allowSide > 0) return "No Push";
+		if (s != null && s.hasEffect(MobEffects.LEVITATION)) return "Anti Levitation";
+		return recentType(s != null && !s.onGround() ? "Air Stop" : "Movement");
+	}
+
+	private String speedType(Vec3 target, boolean fromGround) {
+		SimPlayer s = sim;
+		if (s == null) return "Speed";
+		if (s.isFallFlying()) return "Elytra Speed";
+		if (onLiquid(target) || atSurface(target)) return "Jesus";
+		if (s.isInWater() || s.isInLava()) return "Fast Swim";
+		if (!s.useItem.isEmpty() || ac.player().isUsingItem() || input.shift() && !s.getAbilities().flying || s.slowedByBlock()
+				|| ac.player().level().getBlockState(BlockPos.containing(target.x, target.y - 0.2, target.z)).is(net.minecraft.world.level.block.Blocks.SLIME_BLOCK)) return "No Slow";
+		if (cantSprint() != null) return "Keep Sprint";
+		if (ac.clientSprinting && !forward(input)) return "Omni Sprint";
+		if (s.getAbilities().flying) return "Fly Speed";
+		if (s.hasEffect(dev.wardenworks.anticheat.platform.Fx.SLOWNESS)) return "Anti Slowness";
+		return fromGround ? "Speed" : "Air Speed";
+	}
+
+	private static double horizontal(Vec3 v) {
+		return Math.sqrt(v.x * v.x + v.z * v.z);
+	}
+
+	/** A block right beside it (not under or over): climbing a wall looks like this. */
+	private boolean againstWall(Vec3 at) {
+		SimPlayer s = sim;
+		if (s == null) return false;
+		AABB box = s.getDimensions(s.getPose()).makeBoundingBox(at);
+		box = new AABB(box.minX - 0.05, box.minY + 0.1, box.minZ - 0.05, box.maxX + 0.05, box.maxY - 0.1, box.maxZ + 0.05);
+		return !s.level().noCollision(s, box);
+	}
+
+	/** In water or lava with the head out: at the top, where Jesus floats up to. */
+	private boolean atSurface(Vec3 at) {
+		var level = ac.player().level();
+		return !level.getFluidState(BlockPos.containing(at.x, at.y + 0.1, at.z)).isEmpty()
+				&& level.getFluidState(BlockPos.containing(at.x, at.y + 1.0, at.z)).isEmpty();
+	}
+
+	private static double jumpPower(SimPlayer s) {
+		double j = s.getAttributeValue(net.minecraft.world.entity.ai.attributes.Attributes.JUMP_STRENGTH);
+		if (s.hasEffect(dev.wardenworks.anticheat.platform.Fx.JUMP_BOOST)) j += 0.1 * (s.getEffect(dev.wardenworks.anticheat.platform.Fx.JUMP_BOOST).getAmplifier() + 1);
+		return j;
+	}
+
+	/** Standing on the top of water or lava, the feet just above it. */
+	private boolean onLiquid(Vec3 at) {
+		var level = ac.player().level();
+		return !level.getFluidState(BlockPos.containing(at.x, at.y - 0.1, at.z)).isEmpty()
+				&& level.getFluidState(BlockPos.containing(at.x, at.y + 0.3, at.z)).isEmpty();
+	}
+
+	/** Its claimed spot is inside blocks where ours isn't. */
+	private boolean phased(Vec3 dv) {
+		SimPlayer s = sim;
+		if (s == null) return false;
+		var box = s.getBoundingBox().deflate(0.05);
+		return s.level().noCollision(s, box) && !s.level().noCollision(s, box.move(dv));
+	}
+
+	/**
+	 * Puts the player back. The first time to the last spot with nothing unexplained (a real player we got wrong
+	 * barely notices). Caught again soon after: back to where it last stood before the first one, every time, until
+	 * it plays legit for REPEAT_TICKS. So a cheat that keeps going, or pauses after each setback like most do, gets
+	 * nowhere.
+	 */
+	private void punish(Vec3 fallback, Vec3 fallbackDelta, Vec3 near, String why, boolean preferFallback) {
+		jumpUnsure = true;
+		long now = ac.clientTicks;
+		Vec3 to, vel;
+		if (anchorPos != null && now < anchorUntil && usable(anchorPos, now - 1, now, near, SAFE_DIST * 2)) {
+			fallAnchor(now);
+			to = anchorPos;
+			vel = anchorDelta;
+		} else {
+			if (!preferFallback && usable(safePos, safeTick, now, near, SAFE_DIST)) {
+				to = safePos;
+				vel = safeDelta;
+				// a spot up in the air from a while ago: where a player who stopped there would be by now
+				Vec3[] fell = fallFor(to, vel, now - safeTick);
+				if (fell != null) {
+					to = fell[0];
+					vel = fell[1];
+				}
+			} else {
+				to = fallback;
+				vel = fallbackDelta;
+			}
+			// (not for a glide: back on the tower it took off from, it starts the glide over higher than it was)
+			if (usable(groundPos, groundTick, now, near, SAFE_DIST) && (sim == null || !sim.isFallFlying())) {
+				anchorPos = groundPos;
+				anchorDelta = groundDelta;
+			} else {
+				anchorPos = to;
+				anchorDelta = vel;
+			}
+		}
+		anchorUntil = now + REPEAT_TICKS;
+		anchorTick = now;
+		lastFallPos = to;
+		lastFallDelta = vel;
+		lastFallTick = now;
+		setbackTo = to;
+		setback(to, vel, why);
+		if (sim != null) {
+			sim.setPos(to);
+			sim.setDeltaMovement(vel);
+		}
+	}
+
+	private final SimPlayer.Plan fallPlan = new SimPlayer.Plan();
+	private long anchorTick;
+
+	/**
+	 * An anchor up in the air falls the way a player who let go of every key would, for the ticks since the last
+	 * setback. Otherwise a cheat caught over and over (hover, elytra fly) gets held up in the air by its own setbacks.
+	 */
+	private void fallAnchor(long now) {
+		if (anchorPos == null) return;
+		Vec3[] fell = fallFor(anchorPos, anchorDelta, now - anchorTick);
+		if (fell == null) return;
+		anchorPos = fell[0];
+		anchorDelta = fell[1];
+	}
+
+	private long bigFallTick = -1000;
+	private @Nullable Vec3 lastFallPos;
+	private Vec3 lastFallDelta = Vec3.ZERO;
+	private long lastFallTick = -1000;
+
+	/**
+	 * Where a player at pos (moving vel) is after n ticks with no keys, in the air or in water or lava (where it sinks
+	 * slowly), or null when it's standing, allowed to fly or riding, or that spot can't be used. In a liquid too, or a
+	 * float cheat (Jesus) caught over and over gets held at the top by its own setbacks.
+	 */
+	private @Nullable Vec3[] fallFor(Vec3 pos, Vec3 vel, long ticks) {
+		SimPlayer s = sim;
+		ServerPlayer pl = ac.player();
+		int n = (int) Math.min(60, ticks);
+		if (s == null || n <= 0 || pl.getAbilities().mayfly || pl.isPassenger()) return null;
+		AABB box = s.getDimensions(s.getPose()).makeBoundingBox(pos);
+		if (!pl.level().noCollision(s, box.move(0, -0.05, 0))) return null;
+		s.setPos(pos);
+		s.setDeltaMovement(vel);
+		// facing the way it moves: a glide goes on straight instead of turning to wherever it looks now
+		if (vel.horizontalDistanceSqr() > 1.0E-4) s.setYRot((float) (Mth.atan2(vel.z, vel.x) * Mth.RAD_TO_DEG) - 90.0F);
+		for (int i = 0; i < n; i++) s.clientTick(fallPlan);
+		Vec3 at = s.position();
+		if (!pl.level().noCollision(s, s.getDimensions(s.getPose()).makeBoundingBox(at))) return null;
+		return new Vec3[] {at, s.getDeltaMovement()};
+	}
+
+	private boolean usable(@Nullable Vec3 pos, long tick, long now, Vec3 near, double dist) {
+		if (pos == null || now - tick > SAFE_AGE || pos.distanceTo(near) > dist || sim == null) return false;
+		// a block placed there since would trap the player
+		return ac.player().level().noCollision(sim, sim.getDimensions(sim.getPose()).makeBoundingBox(pos));
+	}
+
+	private void setback(Vec3 pos, Vec3 velocity, String why) {
+		countFall(pos);
+		ac.setback(pos, velocity, why);
+	}
+
+	/**
+	 * A setback down through open air is still a fall. Vanilla only counts falls from moves, never from teleports, so
+	 * without this a cheat caught all the way down (No Fall sending "on the ground" mid-air) lands with no fall damage.
+	 * Not for a setback onto the ground (back where it stood) or into water, where nobody would have fallen.
+	 */
+	private void countFall(Vec3 to) {
+		ServerPlayer pl = ac.player();
+		SimPlayer s = sim;
+		double drop = pl.getY() - to.y;
+		if (drop <= 0 || s == null || pl.getAbilities().mayfly || pl.isPassenger() || pl.isInWater() || pl.isFallFlying()) return;
+		AABB box = s.getDimensions(s.getPose()).makeBoundingBox(to);
+		if (!pl.level().noCollision(s, box.move(0, -0.05, 0)) || pl.level().containsAnyLiquid(box.inflate(0.05))) return;
+		pl.fallDistance += drop;
+	}
+
+	// ------------------------------------------------------------ the guesses
+
+	/**
+	 * The client is surely using an item right now: well inside a use the server started, nothing that stops it this
+	 * tick (letting go, a new hotbar slot), the same item still in that hand. Then its keys can't hit, use or dig.
+	 */
+	public boolean surelyUsing() {
+		ServerPlayer pl = ac.player();
+		if (!pl.isUsingItem() || useStart < 0) return false;
+		// The "not using" from the last use may land after the client started this one (it finished a bite and went
+		// straight on to the next). It stops the client's use until our "using" for this one gets there too.
+		if (staleNotUsing && (usingStamp < 0 || ac.lag.confirmed() - usingStamp <= 0)) return false;
+		if (useMaybeDropped()) return false;
+		long since = ac.clientTicks - useStart;
+		return since >= 2 && since < useLength - 3 && !gRelease && !gSlot && ItemStack.isSameItem(pl.getItemInHand(pl.getUsedItemHand()), useStack);
+	}
+
+	/** Can the client be using an item right now? Sure only well inside a long use with nothing in the way. */
+	private boolean[] useOptions(ServerPlayer pl) {
+		boolean server = pl.isUsingItem();
+		if (server) useStack = pl.getUseItem();
+		if (surelyUsing()) return new boolean[] {true};
+		if (server || ac.clientTicks - lastUsing < 40) return useStack.isEmpty() ? new boolean[] {false} : new boolean[] {false, true};
+		return new boolean[] {false};
+	}
+
+	/**
+	 * Sprint for this tick: what the client said, unless vanilla would surely have stopped it (no forward key on
+	 * land).
+	 */
+	private boolean sprintFor(SimPlayer s) {
+		boolean sprint = ac.clientSprinting;
+		if (sprint && ac.sprintKnown && !forward(input) && !s.isSwimming() && !s.isInWater() && warmup == 0) {
+			if (!sprintFlagged) ac.flag(Check.SPRINT, AcPlayer.shootsArrows(ac.player()) ? "Arrow Damage" : "Omni Sprint", 1, "kept sprinting without moving forward");
+			sprintFlagged = true;
+			return false;
+		}
+		sprintFlagged = false;
+		return sprint;
+	}
+
+	private void checkSprintStart(SimPlayer s) {
+		if (!ac.sprintKnown) return;
+		String bad = null;
+		if (!forward(input)) bad = "started sprinting without moving forward";
+		if (bad != null && ac.flag(Check.SPRINT, AcPlayer.shootsArrows(ac.player()) ? "Arrow Damage" : "Omni Sprint", 1, bad)) sprintFlagged = true;
+	}
+
+	private boolean hasPending() {
+		return events.size() > used || altCount > 0;
+	}
+
+	/** Saves an exact match, unless an equal state is saved already. Returns the new count. */
+	private int keepExact(SimPlayer s, int h, int k, int count, int b, boolean atk, boolean use, SimPlayer.Fly fly, int jd) {
+		if (count >= nextAlts.length) return count;
+		if (nextAlts[count] == null) nextAlts[count] = new SimPlayer.State();
+		SimPlayer.State st = nextAlts[count];
+		s.save(st);
+		// Only a state with the same packets is the same guess. With fewer packets it can look the same now and
+		// still differ later (a speed update before or after the client restarts its sprint).
+		for (int j = 0; j < count; j++) if (nextK[j] == k && nextAlts[j].sameAs(st)) return count;
+		nextK[count] = k;
+		nextH[count] = h;
+		nextB[count] = b;
+		nextAtk[count] = atk;
+		nextUse[count] = use;
+		nextFly[count] = fly;
+		nextJd[count] = jd;
+		return count + 1;
+	}
+
+	/** Our oldest teleport the client hasn't accepted yet (its place among the packets). */
+	private int firstTeleportSeq() {
+		int min = Integer.MAX_VALUE;
+		for (int v : teleportSeq.values()) min = Math.min(min, v);
+		return min;
+	}
+
+	/** Keys held, like "W A Jump". */
+	public static String keys(Input in) {
+		StringBuilder b = new StringBuilder();
+		if (in.forward()) b.append("W ");
+		if (in.left()) b.append("A ");
+		if (in.backward()) b.append("S ");
+		if (in.right()) b.append("D ");
+		if (in.jump()) b.append("Jump ");
+		if (in.shift()) b.append("Sneak ");
+		if (in.sprint()) b.append("Sprint ");
+		return b.isEmpty() ? "none" : b.toString().trim();
+	}
+
+	private static boolean forward(Input in) {
+		return in.forward() && !in.backward();
+	}
+
+	/** Extra room this tick for things the client sees a bit differently than us. */
+	/** The part of the last allowance that only covers sideways movement (mobs pushing). */
+	private double allowSide;
+
+	/** Client tick blocks around the player were last unsure. */
+	private long unsureAt = -10;
+
+	private double allowance(ServerPlayer pl, SimPlayer s) {
+		double allow = 0;
+		allowSide = 0;
+		pushers.clear();
+		pushIds.clear();
+		pushFrom = s.position();
+		AABB box = s.getBoundingBox();
+		AABB area = box.expandTowards(s.getDeltaMovement()).inflate(1.0);
+		// Blocks the client may see differently. The tick after too: a block that came late (water put down right
+		// as it got teleported in) changes the speed it carries into this tick, while the spot looked the same.
+		if (ac.world.unsureForSim(area)) {
+			unsureAt = ac.clientTicks;
+			allow += 1.0;
+		} else if (ac.clientTicks - unsureAt <= 1) {
+			allow += 1.0;
+		}
+		if (AntiCheat.pistonNear(pl.level(), box.inflate(2.0))) allow += 1.5;
+		for (Entity e : pl.level().getEntities(pl, area.inflate(3.0), e -> !e.isSpectator())) {
+			// how far it really moved last tick (its velocity can be big while it stands still, like a mob with no AI)
+			double moved = Math.min(2.0, Math.sqrt(e.distanceToSqr(e.xo, e.yo, e.zo)));
+			if (dev.wardenworks.anticheat.platform.V.collides(e, s)) {
+				// boats, shulkers, minecarts, happy ghasts: the client sees them where they were a moment ago
+				if (e.getBoundingBox().intersects(area.inflate(1.0))) allow += 0.6 + moved * 3;
+			} else if ((e.isPushable() || e instanceof LivingEntity && !(e instanceof ArmorStand)) && pushBox(e, moved).intersects(box)) {
+				// pushing each other: up to 0.05 per axis per entity, sideways only, away from it. On the client every
+				// mob still ticking pushes, dying ones too (the server says those can't be pushed, but they still push).
+				// Other players push twice: from their tick and from ours.
+				int n = e instanceof net.minecraft.world.entity.player.Player ? 2 : 1;
+				allow += 0.075 * n;
+				allowSide += 0.075 * n;
+				pushers.add(pushCenters(e, moved, n));
+				pushIds.add(e.getId());
+			}
+		}
+		// Mobs the client may still have next to it that the server already has far off (knocked away by a hit while
+		// the client lags behind), and dead ones the server took away: they still push on the client.
+		double sideBefore = allowSide;
+		ac.entities.clientPushers(box.inflate(0.1), pushIds, m -> {
+			pushers.add(m);
+			allowSide += 0.075 * m[5];
+		});
+		allow += allowSide - sideBefore;
+		return allow;
+	}
+
+	/**
+	 * Mobs that may push the client this tick: {min x, min z, max x, max z of where its middle may be, its width,
+	 * pushes a tick}. Where the client was when pushed is {@link #pushFrom} (the start of the tick: a mob ticking
+	 * before the player pushes it before it moves, one ticking after pushed it at the end of the last tick).
+	 */
+	private final java.util.ArrayList<double[]> pushers = new java.util.ArrayList<>();
+	private final it.unimi.dsi.fastutil.ints.IntOpenHashSet pushIds = new it.unimi.dsi.fastutil.ints.IntOpenHashSet();
+	private Vec3 pushFrom = Vec3.ZERO;
+
+	private double[] pushCenters(Entity e, double moved, int n) {
+		double r = 0.05 + moved * 3;
+		double x0 = e.getX() - r, x1 = e.getX() + r, z0 = e.getZ() - r, z1 = e.getZ() + r;
+		double[] seen = ac.entities.centerRange(e.getId());
+		if (seen != null) {
+			x0 = Math.min(x0, seen[0] - 0.05);
+			z0 = Math.min(z0, seen[1] - 0.05);
+			x1 = Math.max(x1, seen[2] + 0.05);
+			z1 = Math.max(z1, seen[3] + 0.05);
+		}
+		double w = Math.max(e.getBbWidth(), ac.entities.widest(e.getId(), e.getBbWidth()));
+		return new double[] {x0, z0, x1, z1, w, n};
+	}
+
+	/** The 16 directions pushes are checked in. */
+	private static final double[] DIR_X = new double[16], DIR_Z = new double[16];
+	static {
+		for (int k = 0; k < 16; k++) {
+			DIR_X[k] = Math.cos(k * Math.PI / 8);
+			DIR_Z[k] = Math.sin(k * Math.PI / 8);
+		}
+	}
+
+	/**
+	 * The farthest the pushes from one mob this tick can move the client along each of the 16 directions: vanilla's
+	 * Entity.push, from every spot it may be at that touches the client (a fine grid over just that part, it changes
+	 * smoothly). Never less than 0 (no push at all).
+	 */
+	private void pushReach(double[] m, double[] out) {
+		java.util.Arrays.fill(out, 0);
+		double pw = sim != null ? sim.getBbWidth() : 0.6;
+		double touch = (pw + m[4]) / 2;
+		// where its middle can be and still touch: the rest can't push
+		double x0 = Math.max(m[0], pushFrom.x - touch), x1 = Math.min(m[2], pushFrom.x + touch);
+		double z0 = Math.max(m[1], pushFrom.z - touch), z1 = Math.min(m[3], pushFrom.z + touch);
+		if (x0 > x1 || z0 > z1) return;
+		final int n = 12;
+		for (int i = 0; i <= n; i++) {
+			double sx = x0 + (x1 - x0) * i / n - pushFrom.x;
+			for (int j = 0; j <= n; j++) {
+				double sz = z0 + (z1 - z0) * j / n - pushFrom.z;
+				double f = Math.max(Math.abs(sx), Math.abs(sz));
+				if (f < 0.01) continue;
+				f = Math.sqrt(f);
+				double g = Math.min(1.0, 1.0 / f);
+				double px = -sx / f * g * 0.05, pz = -sz / f * g * 0.05;
+				for (int k = 0; k < 16; k++) out[k] = Math.max(out[k], px * DIR_X[k] + pz * DIR_Z[k]);
+			}
+		}
+		// a little over, for the grid and float rounding
+		for (int k = 0; k < 16; k++) out[k] = out[k] * m[5] * 1.1 + 0.002;
+	}
+
+	private final double[] reachTmp = new double[16], reachSum = new double[16];
+
+	/**
+	 * How far a sideways miss (dx, dz) goes past what the mobs around could have pushed, plus the room the other
+	 * allowances give in every direction. Checked in 16 directions: a push only goes away from the mob, so speed the
+	 * way you face while walking into one (GrimCollide speed) is no push.
+	 */
+	private double pushExcess(double dx, double dz, double other) {
+		java.util.Arrays.fill(reachSum, other);
+		for (double[] m : pushers) {
+			pushReach(m, reachTmp);
+			for (int k = 0; k < 16; k++) reachSum[k] += reachTmp[k];
+		}
+		double worst = 0;
+		int wk = -1;
+		for (int k = 0; k < 16; k++) {
+			double e = dx * DIR_X[k] + dz * DIR_Z[k] - reachSum[k];
+			if (e > worst) {
+				worst = e;
+				wk = k;
+			}
+		}
+		if (wk >= 0) {
+			StringBuilder b = new StringBuilder(String.format(Locale.ROOT, ", push miss %.4f %.4f from %.3f %.3f, dir %d, other %.4f", dx, dz, pushFrom.x, pushFrom.z, wk, other));
+			for (double[] m : pushers) {
+				pushReach(m, reachTmp);
+				b.append(String.format(Locale.ROOT, "; x %.3f..%.3f z %.3f..%.3f w %.2f n %.0f reach %.4f", m[0], m[2], m[1], m[3], m[4], m[5], reachTmp[wk]));
+			}
+			pushNote = b.toString();
+			pushNoteTick = ac.clientTicks;
+		}
+		return worst;
+	}
+
+	private String pushNote = "";
+	private long pushNoteTick = -1;
+
+	/**
+	 * Where a mob could be when it pushes the client: where it is here, and every spot we sent that the client may
+	 * still show it at or between (a mob knocked back slides there over a few ticks on the client).
+	 */
+	private AABB pushBox(Entity e, double moved) {
+		AABB b = e.getBoundingBox().inflate(0.3 + moved * 3);
+		AABB seen = ac.entities.possibleBox(e.getId(), e.getBbWidth(), e.getBbHeight());
+		return seen == null ? b : b.minmax(seen.inflate(0.1));
+	}
+
+	/**
+	 * Nothing the client could stand on within 0.6 blocks under its feet, in the world it surely has. Blocks it may
+	 * see differently, pistons and solid mobs (boats, shulkers) nearby count as something.
+	 */
+	private boolean nothingUnder(ServerPlayer pl, Vec3 at) {
+		if (ac.mightBeSpectator() || pl.isPassenger()) return false;
+		double w = pl.getBbWidth() / 2 + 0.01;
+		AABB feet = new AABB(at.x - w, at.y - 0.6, at.z - w, at.x + w, at.y + 0.01, at.z + w);
+		if (ac.world.unsureForSim(feet.inflate(0.5)) || AntiCheat.pistonNear(pl.level(), feet.inflate(2.0))) return false;
+		if (!pl.level().getEntities(pl, feet.inflate(2.0), e -> !e.isSpectator() && dev.wardenworks.anticheat.platform.V.collides(e, pl)).isEmpty()) return false;
+		// through our copy, so it counts the blocks the client was sent (fake stone from Anti-ESP is solid to it)
+		return sim != null ? pl.level().noCollision(sim, feet) : pl.level().noCollision(pl, feet);
+	}
+
+	/** The last spot it was at in a chunk its client had (or may have had). */
+	private @Nullable Vec3 lastLoadedPos;
+	/** Ticks {@link #noChunk} checked, and the ones where it checked the falling too (for the tests). */
+	public long noChunkTicks, noChunkSinkTicks;
+	/** The last move, for {@link #noChunk}: its client tick, sideways length, and what held for it. */
+	private long ncTick = Long.MIN_VALUE;
+	private int ncStamp = -1;
+	private double ncH;
+	private double ncDy;
+	private boolean ncEligible, ncSettled, ncGround, ncPath;
+	/** When we last sent something that changes how the client moves (a push, effect, ability...). */
+	private int motionStamp = -1;
+
+	/**
+	 * A vanilla client keeps ticking in a chunk it doesn't have, but to it the world there is empty air: nothing to
+	 * stand on or bump into (on 1.21.11 ClientLevel.hasChunk is always true, so it just falls with normal gravity). So
+	 * when nothing it could touch this tick was ever sent, it keeps at most 91% of last tick's sideways move plus air
+	 * steering, can't land, and falls exactly like in mid-air. This runs while the normal check waits for chunks, so
+	 * outrunning chunk sending, or a cheat that stops taking chunks, gains nothing. True to drop the move.
+	 */
+	private boolean noChunk(ServerPlayer pl, Vec3 claimed, @Nullable ServerboundMovePlayerPacket p, @Nullable String follow) {
+		ChunkPos here = pl.chunkPosition();
+		if (!ac.world.surelyMissing(dev.wardenworks.anticheat.platform.V.x(here), dev.wardenworks.anticheat.platform.V.z(here))) lastLoadedPos = pl.position();
+		Vec3 from = clientLast;
+		boolean ground = p != null && p.isOnGround();
+		boolean consec = from != null && ac.clientTicks - ncTick == 1;
+		boolean settled = motionStamp < 0 || ac.lag.has(motionStamp);
+		boolean watch = (follow == null || "chunks loading".equals(follow)) && !pl.isPassenger() && !ac.exempt() && ac.clientLoaded;
+		AABB box = from == null ? null : pl.getBoundingBox().move(from.subtract(pl.position()));
+		boolean eligible = watch && box != null && !pl.isFallFlying() && !pl.getAbilities().mayfly && !pl.isAutoSpinAttack() && rockets.isEmpty()
+				&& !pl.hasEffect(MobEffects.LEVITATION) && !pl.hasEffect(MobEffects.DOLPHINS_GRACE)
+				&& pl.level().getEntities(pl, box.inflate(5.0), e -> !e.isSpectator() && (e.isPushable() || dev.wardenworks.anticheat.platform.V.collides(e, pl))).isEmpty();
+		double dx = from == null ? 0 : claimed.x - from.x, dy = from == null ? 0 : claimed.y - from.y, dz = from == null ? 0 : claimed.z - from.z;
+		double h = Math.sqrt(dx * dx + dz * dz);
+		double maxH = ncH * 0.91 + 0.026 + 0.002;
+		// Only the chunks under its own box matter: landing needs a block under where it ended up, and bumping into
+		// things only ever takes speed away. For the falling rule the way it went last tick (water at the start,
+		// bubble columns, anything to land on) has to have been empty too.
+		AABB end = eligible ? box.move(dx, dy, dz) : null;
+		boolean landNone = eligible && ac.world.surelyMissing(end.inflate(0.05, 0, 0.05));
+		boolean startNone = eligible && ac.world.surelyMissing(box.inflate(0.05, 0, 0.05));
+		// how it falls when nothing is in the way (LivingEntity.travelInAir: gravity, then 2% drag)
+		double g = pl.getAttributeValue(Attributes.GRAVITY);
+		if (ncDy <= 0 && pl.hasEffect(MobEffects.SLOW_FALLING)) g = Math.min(g, 0.01);
+		double want = (ncDy - g) * 0.98;
+		boolean pathNone = eligible && ac.world.surelyMissing(box.expandTowards(dx, Math.min(dy, want) - 0.1, dz).inflate(0.05, 0, 0.05));
+		// last tick was a normal tick right before this one, with nothing new sent to the client since
+		boolean prevOk = consec && ncEligible && ncSettled && motionStamp == ncStamp;
+		if (landNone && consec || startNone && prevOk && !ncGround) noChunkTicks++;
+		String type = null, why = null;
+		Check c = Check.MOVEMENT;
+		if (landNone && consec && ground) {
+			// standing on nothing is the lie; going faster than even a sprint on real ground names it Speed
+			double fastest = 2.2 * Math.max(0.1, pl.getAttributeValue(Attributes.MOVEMENT_SPEED)) * 1.3 + 0.25;
+			c = h > fastest ? Check.SPEED : Check.GROUND;
+			type = h > fastest ? "Speed" : "No Fall";
+			why = h > fastest ? String.format(Locale.ROOT, "walked %.3f a tick on nothing in a chunk it was never sent", h)
+					: "said it was on the ground in a chunk it was never sent (there's nothing to stand on there)";
+		} else if (startNone && prevOk && !ncGround && h > maxH) {
+			c = Check.SPEED;
+			type = "Speed";
+			why = String.format(Locale.ROOT, "moved %.3f sideways in a chunk it was never sent (%.3f at most there)", h, maxH);
+		} else if (pathNone && prevOk && !ncGround && ncPath) {
+			noChunkSinkTicks++;
+			if (Math.abs(dy - want) > 1.0E-3) {
+				c = dy > want ? Check.FLY : Check.MOVEMENT;
+				type = dy > want ? "Fly" : "Fast Fall";
+				why = String.format(Locale.ROOT, "%s %.3f in a chunk it was never sent, where a real client just falls (%.3f)", dy >= 0 ? "went up" : "dropped",
+						Math.abs(dy), want);
+			}
+		}
+		double d = from == null ? 0 : claimed.distanceTo(from);
+		if (why == null && watch && d > 10 && ac.world.surelyMissing(SectionPos.blockToSectionCoord(claimed.x), SectionPos.blockToSectionCoord(claimed.z))) {
+			type = "Teleport";
+			why = String.format(Locale.ROOT, "jumped %.1f blocks into a chunk it was never sent", d);
+		}
+		ncDy = dy;
+		ncTick = ac.clientTicks;
+		ncH = h;
+		ncEligible = eligible;
+		ncSettled = settled;
+		ncStamp = motionStamp;
+		ncGround = ground;
+		ncPath = eligible && ac.world.surelyMissing(box.expandTowards(dx, dy, dz).inflate(0.05, 0, 0.05));
+		if (why == null) return false;
+		if (!ac.flag(c, type, Math.min(5, 1 + d), why) || !AntiCheat.config.setbacks) return false;
+		Vec3 to = lastLoadedPos != null && from != null && lastLoadedPos.distanceTo(from) < 64 ? lastLoadedPos : from != null ? from : pl.position();
+		setback(to, Vec3.ZERO, "movement");
+		needsReset = true;
+		ncTick = Long.MIN_VALUE;
+		return true;
+	}
+
+	private void follow(ServerPlayer pl, String why) {
+		followTicks++;
+		if (!followNote.contains(why)) followNote += (followNote.isEmpty() ? "" : ",") + why;
+		if (predicting || !why.equals(followWhy)) ac.note("movement: following (" + why + ")");
+		predicting = false;
+		followWhy = why;
+		needsReset = true;
+		advantage = 0;
+		dropReceived();
+	}
+
+	/** Some chunk within 3 blocks isn't surely on the client yet (set by {@link #followReason}). */
+	private boolean chunksNear;
+
+	/**
+	 * Where a move from one spot to another can feel the blocks: the box swept along it. Water and lava flow by the
+	 * blocks next to them, so near those it reaches a block further.
+	 */
+	private AABB moveArea(ServerPlayer pl, Vec3 from, Vec3 to) {
+		AABB a = pl.getBoundingBox().move(from.subtract(pl.position())).expandTowards(to.subtract(from));
+		return a.inflate(pl.isInWater() || pl.isInLava() || pl.level().containsAnyLiquid(a.inflate(1.0)) ? 1.0 : 0.05);
+	}
+
+	/** Reasons we can't predict right now and just accept what the client says. */
+	private @Nullable String followReason(ServerPlayer pl, @Nullable Vec3 target) {
+		if (!AntiCheat.config.enabled || !ac.on(Check.MOVEMENT)) return "check off";
+		if (ac.exempt()) return "exempt";
+		if (!ac.clientLoaded) return "loading in";
+		if (riding()) return "riding";
+		if (pl.isDeadOrDying() || pl.isSleeping()) return "dead or asleep";
+		if (!ac.gameMode.settled() || ac.mightBeSpectator()) return "game mode";
+		if (ac.mightBeCreative() && !AntiCheat.config.checkCreative) return "creative";
+		if (pl.isAutoSpinAttack() || ac.clientTicks < riptideUntil) return "riptide";
+		// A client sees air where it hasn't got the chunk yet. Only the chunks this move touches can change how it
+		// moved, so standing next to a chunk that's still coming isn't a free pass to fly. If the legit move would
+		// have touched one, the check goes along after all (see tickInner).
+		chunksNear = !ac.world.hasChunks(pl.getBoundingBox().inflate(3.0));
+		if (chunksNear && (clientLast == null || target == null || clientLast.distanceToSqr(target) > 100
+				|| !ac.world.hasChunks(moveArea(pl, clientLast, target)))) return "chunks loading";
+		return null;
+	}
+}

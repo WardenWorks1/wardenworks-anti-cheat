@@ -1,0 +1,481 @@
+package dev.wardenworks.anticheat.checks;
+
+import dev.wardenworks.anticheat.core.AcPlayer;
+import dev.wardenworks.anticheat.core.AntiCheat;
+import dev.wardenworks.anticheat.core.Check;
+import java.util.ArrayList;
+import java.util.Locale;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.protocol.game.ServerboundInteractPacket;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.Pose;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+//#if MC >= 1.21.11
+import net.minecraft.world.entity.boss.enderdragon.EnderDragonPart;
+import net.minecraft.world.item.component.AttackRange;
+//#else
+import net.minecraft.world.entity.boss.EnderDragonPart;
+//#endif
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraft.world.phys.shapes.VoxelShape;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * Hits. Reach, ghost, multi, order, busy and a second hit without a swing are known the moment the hit arrives and
+ * get cancelled. Aim, wall and a hit with no swing at all are only known at the end of the tick, after the hit
+ * landed, so they lock that player's hits: every hit gets cancelled until LOCK_TICKS have passed without another bad
+ * one. Hits during the lock still get checked, so a cheat that keeps going never lands another hit.
+ */
+public final class Combat {
+	/** Where the client's eye could be: its position is known to 0.0002 when it didn't send one. */
+	static final double POS_SLACK = 2.5e-4;
+	static final double EPS = 1e-3;
+
+	private record Hit(int target, AABB box, double range, Vec3[] eyes, String name, boolean walled) {
+	}
+
+	private final AcPlayer ac;
+	private final ArrayList<Hit> hits = new ArrayList<>(2);
+	/** Hits are cancelled until this client tick. Every bad hit pushes it out again. */
+	private long lockUntil;
+	static final int LOCK_TICKS = 100;
+	/** Entity reach before the last attribute change, kept until the client has the new one. */
+	private double oldRange = 3;
+	private int rangeStamp = -1;
+	private double lastEye;
+	/** The server says the player has been using an item since this client tick, and the client surely still is. */
+	private long usingSince = -1;
+
+	public Combat(AcPlayer ac) {
+		this.ac = ac;
+	}
+
+	/** A hit (26.1 has its own packet for those) rather than a right click on an entity. */
+	public static boolean isAttack(net.minecraft.network.protocol.Packet<?> packet) {
+		//#if MC >= 26.1
+		return packet instanceof net.minecraft.network.protocol.game.ServerboundAttackPacket;
+		//#else
+		if (!(packet instanceof ServerboundInteractPacket p)) return false;
+		boolean[] a = {false};
+		p.dispatch(new ServerboundInteractPacket.Handler() {
+			@Override
+			public void onInteraction(InteractionHand hand) {
+			}
+
+			@Override
+			public void onInteraction(InteractionHand hand, Vec3 at) {
+			}
+
+			@Override
+			public void onAttack() {
+				a[0] = true;
+			}
+		});
+		return a[0];
+		//#endif
+	}
+
+	/** The entity a hit or entity click is for. */
+	public static int targetId(net.minecraft.network.protocol.Packet<?> p) {
+		//#if MC >= 26.1
+		if (p instanceof net.minecraft.network.protocol.game.ServerboundAttackPacket a) return a.entityId();
+		return ((ServerboundInteractPacket) p).entityId();
+		//#else
+		return dev.wardenworks.anticheat.platform.Priv.entityId((ServerboundInteractPacket) p);
+		//#endif
+	}
+
+	/**
+	 * Can a sprint hit on this slow the client down? Only when the client's own copy says it got hurt
+	 * (Entity.hurtClient): mobs never do there, other players, vehicles, frames, crystals and the like do. Unknown
+	 * entities might be anything.
+	 */
+	private static boolean slowsOnClient(@org.jetbrains.annotations.Nullable Entity e) {
+		return e == null || e instanceof net.minecraft.world.entity.player.Player || e instanceof net.minecraft.world.entity.vehicle.VehicleEntity
+				|| e instanceof net.minecraft.world.entity.decoration.BlockAttachedEntity || e instanceof net.minecraft.world.entity.boss.enderdragon.EndCrystal
+				|| e instanceof net.minecraft.world.entity.projectile.ShulkerBullet || e instanceof net.minecraft.world.entity.item.ItemEntity
+				|| e instanceof net.minecraft.world.entity.ExperienceOrb;
+	}
+
+	/** Returns true to drop the packet. */
+	public boolean interact(net.minecraft.network.protocol.Packet<?> p) {
+		boolean attack = isAttack(p);
+		AcPlayer.Group g = ac.group;
+		if (!attack) return ac.blocks.useOrder("clicking an entity") || ac.outOfOrder("entity click") || ac.inMenu("clicked an entity");
+		// moves before a hit in the same tick: a fake little hop to make the server think it's falling (crits)
+		if (ac.keyAction("hitting") || ac.outOfOrder(g.moves >= 2 ? ("Extra Move".equals(ac.extraMoveName()) ? "Criticals" : ac.extraMoveName()) : g.moves == 1 ? "Kill Aura" : "Packet Order", "hit") || ac.inMenu("hit something")) return true;
+		// hits come first in the key part, then uses; a tick that lets go of an item has no hits; finishing a block is last
+		boolean order = false;
+		boolean shield = ac.player().getOffhandItem().is(net.minecraft.world.item.Items.SHIELD) || ac.player().getMainHandItem().is(net.minecraft.world.item.Items.SHIELD);
+		if (g.used != null) {
+			order = ac.wrongOrder(shield ? "Auto Block" : "Multitask", "hit right after " + g.used + " in the same tick");
+		} else if (g.released) {
+			order = ac.wrongOrder(shield ? "Auto Block" : "Multitask", "hit right after letting go of an item in the same tick");
+		} else if (g.stoppedDigging) {
+			order = ac.wrongOrder("Packet Order", "hit after finishing a block in the same tick");
+		}
+		g.slotFixed = g.pastDrop = "hitting";
+		if (order && AntiCheat.config.cancelBadHits) return true;
+		ServerPlayer player = ac.player();
+		int id = targetId(p);
+		ac.movement.attacked(slowsOnClient(dev.wardenworks.anticheat.platform.V.level(player).getEntityOrPart(id)));
+
+		boolean drop = false;
+		if (ac.group.swingOwed && !ac.mightBeSpectator()) drop = cancel(Check.SWING, "No Swing", 1, "hit again without swinging");
+		ac.group.swingOwed = true;
+
+		if (ac.group.attackTarget != -1 && ac.group.attackTarget != id) {
+			int first = ac.group.attackTarget;
+			drop |= cancel(Check.MULTI, "Multi Aura", 1, "hit two targets in one tick (" + first + ", " + id + ")");
+		}
+		ac.group.attackTarget = id;
+
+		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(player);
+		Entity target = level.getEntityOrPart(id);
+		if (target == null) return drop; // vanilla ignores it
+		int tracked = target instanceof EnderDragonPart part ? part.parentMob.getId() : id;
+		if (ac.entities.complete && !ac.entities.known(tracked)) {
+			String what = ac.entities.surelyGone(tracked) ? "an entity that was already gone" : "an entity the client was never sent";
+			drop |= cancel(Check.GHOST, "Kill Aura", 1, "hit " + what + " (" + name(target) + ")");
+		}
+		if (ac.mightBeSpectator()) return drop;
+		drop |= locked();
+		if (target instanceof EnderDragonPart) return drop;
+
+		boolean busy = usingSince >= 0 && usingSince < ac.clientTicks && player.isUsingItem() && !ac.movement.useMaybeDropped();
+		if (busy) drop |= cancel(Check.BUSY, player.getUseItem().is(net.minecraft.world.item.Items.SHIELD) ? "Auto Block" : "Hit While Using", 1, "hit while using " + player.getUseItem().getHoverName().getString());
+
+		if (ac.awaitingTeleport() || ac.movement.following()) return drop;
+		AABB box = ac.entities.possibleBox(tracked, target.getBbWidth(), target.getBbHeight());
+		if (box == null) return drop;
+
+		double margin = target.getPickRadius();
+		double range;
+		//#if MC >= 1.21.11
+		AttackRange ar = player.getMainHandItem().get(DataComponents.ATTACK_RANGE);
+		if (ar != null) {
+			range = (ac.mightBeCreative() ? Math.max(ar.maxRange(), ar.maxCreativeRange()) : ar.maxRange()) + ar.hitboxMargin();
+			margin = Math.max(margin, ar.hitboxMargin());
+		} else {
+			range = entityRange(player);
+		}
+		//#else
+		range = entityRange(player);
+		//#endif
+		box = box.inflate(margin);
+		Vec3[] eyes = eyes(player);
+		double slack = POS_SLACK + EPS + (player.isPassenger() ? 1.0 : 0);
+		double best = Double.MAX_VALUE;
+		for (Vec3 eye : eyes) best = Math.min(best, distance(eye, box));
+		if (best > range + slack) {
+			String d = String.format(Locale.ROOT, "%.3f blocks, max %.2f, %s", best, range, name(target));
+			drop |= cancel(Check.REACH, "Reach", best - range > 0.5 ? 2 : 1, d);
+		}
+		// Behind walls from every eye, whichever way it looks: that needs no rotation, so it's stopped right away.
+		boolean walled = !player.isPassenger() && hidden(eyes, box, range + slack);
+		if (walled) drop |= cancel(Check.WALL, "Hit Through Wall", 1, "hit " + name(target) + " behind a wall");
+		// checked at the end of the tick even when it's dropped, so a lock keeps going while the cheat does
+		if (!player.isPassenger()) hits.add(new Hit(id, box, range, eyes, name(target), walled));
+		return drop;
+	}
+
+	/** Flags a hit that can be stopped now. True to drop it. */
+	private boolean cancel(Check c, String type, double weight, String detail) {
+		return ac.flag(c, type, weight, detail) && AntiCheat.config.cancelBadHits;
+	}
+
+	/** Flags a hit that already landed: the next hits get cancelled. */
+	private void late(Check c, String type, double weight, String detail) {
+		if (ac.flag(c, type, weight, detail)) lockUntil = ac.clientTicks + LOCK_TICKS;
+	}
+
+	private boolean locked() {
+		return ac.clientTicks < lockUntil && AntiCheat.config.cancelBadHits;
+	}
+
+	/** A hit already went through that shouldn't have: the next ones get cancelled. */
+	public void lock() {
+		lockUntil = ac.clientTicks + LOCK_TICKS;
+	}
+
+	/** A hit or stab this tick had no swing after it. */
+	public void noSwing() {
+		late(Check.SWING, "No Swing", 1, "hit without swinging");
+	}
+
+	public void afterInteract(net.minecraft.network.protocol.Packet<?> p) {
+	}
+
+	/** Returns true to drop the packet. */
+	public boolean swing(InteractionHand hand) {
+		// Not a key action: throwing an item out of any screen (Q on a slot, or clicking outside) swings the arm
+		// first and then sends the click, chest open or not (LivingEntity.drop on the client).
+		if (ac.outOfOrder("swing")) return false; // a swing does nothing; flag only
+		if (hand == InteractionHand.MAIN_HAND) ac.group.swingOwed = false;
+		return false;
+	}
+
+	/** A spear stab: the client swings right after it like after a hit. */
+	public boolean stab() {
+		boolean drop = ac.group.swingOwed && !ac.mightBeSpectator() && cancel(Check.SWING, "No Swing", 1, "stabbed again without swinging");
+		ac.group.swingOwed = true;
+		return drop || !ac.mightBeSpectator() && locked();
+	}
+
+	private double entityRange(ServerPlayer p) {
+		double now = p.getAttributeValue(Attributes.ENTITY_INTERACTION_RANGE);
+		if (rangeStamp >= 0) {
+			if (ac.lag.has(rangeStamp)) rangeStamp = -1;
+			else return Math.max(now, oldRange);
+		}
+		return now;
+	}
+
+	/** Our attributes were sent: the client may still have the old reach for a while. */
+	public void attributesSent() {
+		if (rangeStamp < 0) oldRange = ac.player().getAttributeValue(Attributes.ENTITY_INTERACTION_RANGE);
+		oldRange = Math.max(oldRange, lastRange);
+		rangeStamp = ac.lag.stamp();
+	}
+
+	private double lastRange = 3;
+
+	private Vec3[] eyes(ServerPlayer p) {
+		double x = p.getX(), y = p.getY(), z = p.getZ();
+		double a = p.getEyeHeight(Pose.STANDING), b = p.getEyeHeight(Pose.CROUCHING), c = p.getEyeHeight(), d = lastEye == 0 ? c : lastEye;
+		return new Vec3[] {new Vec3(x, y + a, z), new Vec3(x, y + b, z), new Vec3(x, y + c, z), new Vec3(x, y + d, z)};
+	}
+
+	static double distance(Vec3 eye, AABB box) {
+		double dx = Math.max(0, Math.max(box.minX - eye.x, eye.x - box.maxX));
+		double dy = Math.max(0, Math.max(box.minY - eye.y, eye.y - box.maxY));
+		double dz = Math.max(0, Math.max(box.minZ - eye.z, eye.z - box.maxZ));
+		return Math.sqrt(dx * dx + dy * dy + dz * dz);
+	}
+
+	static String name(Entity e) {
+		return e.getType().getDescription().getString() + (e instanceof ServerPlayer sp ? " " + sp.getScoreboardName() : "");
+	}
+
+	/**
+	 * The rotation the client used for this tick's hits (from its movement packet, or the last one). Every hit
+	 * this tick came from a ray along it.
+	 */
+	public void rotation(float yaw, float pitch, float headYaw) {
+		if (hits.isEmpty()) return;
+		ArrayList<Hit> list = new ArrayList<>(hits);
+		hits.clear();
+		if (ac.movement.riding()) return;
+		Vec3 dir = view(pitch, yaw);
+		// a spear picks along the head, which still has last tick's yaw (see Blocks.rotation)
+		Vec3[] dirs = holdsSpear(ac.player()) && headYaw != yaw ? new Vec3[] {dir, view(pitch, headYaw)} : new Vec3[] {dir};
+		for (Hit h : list) {
+			double bestEntry = Double.MAX_VALUE;
+			boolean clear = false;
+			boolean aimed = false;
+			look: for (Vec3 d : dirs) for (Vec3 eye : h.eyes) {
+				double t = entry(eye, d, h.box.inflate(POS_SLACK + EPS), h.range + POS_SLACK + 2 * EPS);
+				if (t < 0) continue;
+				aimed = true;
+				bestEntry = Math.min(bestEntry, t);
+				if (!blocked(eye, d, t - EPS)) {
+					clear = true;
+					break look;
+				}
+			}
+			if (!aimed) {
+				// a near miss looks like a bigger hitbox, a wide one like an aura
+				boolean near = false;
+				for (Vec3 d : dirs) for (Vec3 eye : h.eyes) near |= entry(eye, d, h.box.inflate(0.6), h.range + 0.6) >= 0;
+				late(Check.AIM, near ? "Hitboxes" : "Kill Aura", 1, String.format(Locale.ROOT, "hit %s but looked away from it (yaw %.1f, pitch %.1f)", h.name, yaw, pitch));
+			} else if (!clear) {
+				if (h.walled) lockUntil = ac.clientTicks + LOCK_TICKS;
+				else late(Check.WALL, "Hit Through Wall", 1, "hit " + h.name + " through a block");
+			}
+		}
+	}
+
+	public void tickEnd() {
+		if (!hits.isEmpty()) rotation(ac.movement.lastYaw(), ac.movement.lastPitch(), ac.movement.lastYaw());
+		ServerPlayer p = ac.player();
+		lastEye = p.getEyeHeight();
+		lastRange = p.getAttributeValue(Attributes.ENTITY_INTERACTION_RANGE);
+		if (!p.isUsingItem()) usingSince = -1;
+	}
+
+	/** After vanilla handled a use-item packet: did it start using? */
+	public void afterUse() {
+		if (usingSince < 0 && ac.player().isUsingItem()) usingSince = ac.clientTicks;
+	}
+
+	/** The client let go of the use key, or we told it to stop: from here it might not be using. */
+	public void stoppedUsing() {
+		usingSince = -1;
+	}
+
+	/** Same as Entity.calculateViewVector. */
+	/**
+	 * The attack range the client picks with, if it holds one (a spear): LocalPlayer.raycastHitResult reads it off
+	 * the active item, the one in use or else the main hand.
+	 */
+	//#if MC >= 1.21.11
+	static AttackRange reachItem(ServerPlayer p) {
+		AttackRange ar = p.getMainHandItem().get(DataComponents.ATTACK_RANGE);
+		if (ar == null && p.isUsingItem()) ar = p.getUseItem().get(DataComponents.ATTACK_RANGE);
+		return ar;
+	}
+	//#endif
+
+	/** Holds something with an attack range (spears came in 1.21.11). */
+	static boolean holdsSpear(ServerPlayer p) {
+		//#if MC >= 1.21.11
+		return reachItem(p) != null;
+		//#else
+		return false;
+		//#endif
+	}
+
+	/** The spear's min reach: the client's pick skips mobs nearer than this. 0 without one. */
+	static double spearMinRange(ServerPlayer p) {
+		//#if MC >= 1.21.11
+		AttackRange ar = reachItem(p);
+		return ar == null ? 0 : Math.max(ar.minRange(), ar.minCreativeRange());
+		//#else
+		return 0;
+		//#endif
+	}
+
+	public static Vec3 view(float pitch, float yaw) {
+		float h = pitch * (float) (Math.PI / 180.0);
+		float i = -yaw * (float) (Math.PI / 180.0);
+		float j = Mth.cos(i);
+		float k = Mth.sin(i);
+		float l = Mth.cos(h);
+		float m = Mth.sin(h);
+		return new Vec3(k * l, -m, j * l);
+	}
+
+	/** Distance along the ray where it enters the box (0 if it starts inside), or -1 if it misses within maxT. */
+	static double entry(Vec3 o, Vec3 d, AABB b, double maxT) {
+		if (b.contains(o)) return 0;
+		double t0 = 0, t1 = maxT;
+		double[] os = {o.x, o.y, o.z}, ds = {d.x, d.y, d.z};
+		double[] mins = {b.minX, b.minY, b.minZ}, maxs = {b.maxX, b.maxY, b.maxZ};
+		for (int i = 0; i < 3; i++) {
+			if (Math.abs(ds[i]) < 1e-12) {
+				if (os[i] < mins[i] || os[i] > maxs[i]) return -1;
+				continue;
+			}
+			double a = (mins[i] - os[i]) / ds[i], c = (maxs[i] - os[i]) / ds[i];
+			if (a > c) {
+				double s = a;
+				a = c;
+				c = s;
+			}
+			t0 = Math.max(t0, a);
+			t1 = Math.min(t1, c);
+			if (t0 > t1) return -1;
+		}
+		return t0;
+	}
+
+	/**
+	 * No straight line from any eye reaches any part of the box within range without going well into a solid block
+	 * the client surely has. Checks a 4x4x4 grid of points through the box, so a gap has to be smaller than a
+	 * quarter of the mob to be missed, and a corner only counts as in the way when the line goes 0.05 into it.
+	 */
+	private boolean hidden(Vec3[] eyes, AABB box, double range) {
+		for (Vec3 eye : eyes) {
+			for (int i = 0; i < 4; i++)
+				for (int j = 0; j < 4; j++)
+					for (int k = 0; k < 4; k++) {
+						Vec3 pt = new Vec3(Mth.lerp((i + 0.5) / 4, box.minX, box.maxX), Mth.lerp((j + 0.5) / 4, box.minY, box.maxY),
+								Mth.lerp((k + 0.5) / 4, box.minZ, box.maxZ));
+						Vec3 to = pt.subtract(eye);
+						double d = to.length();
+						if (d < 1e-3) return false;
+						if (d > range) continue;
+						if (!blocked(eye, to.scale(1 / d), d - EPS, null, 0.05)) return false;
+					}
+		}
+		return true;
+	}
+
+	/**
+	 * Is there a block in the way before distance maxT? Only blocks you collide with count (so grass, flowers and
+	 * cobwebs never do), and the ray has to hit their outline like the client's own pick does.
+	 */
+	boolean blocked(Vec3 eye, Vec3 dir, double maxT) {
+		return blocked(eye, dir, maxT, null, 0);
+	}
+
+	/**
+	 * Same, never counting the block at {@code skip}, and only when the ray goes well into a block (by
+	 * {@code margin}), so grazing a corner doesn't count.
+	 */
+	boolean blocked(Vec3 eye, Vec3 dir, double maxT, @Nullable BlockPos skip, double margin) {
+		if (maxT <= 0) return false;
+		ServerPlayer p = ac.player();
+		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(p);
+		Vec3 end = eye.add(dir.scale(maxT));
+		BlockPos eyePos = BlockPos.containing(eye);
+		CollisionContext ctx = CollisionContext.of(p);
+		// walk the blocks along the ray
+		int x = Mth.floor(eye.x), y = Mth.floor(eye.y), z = Mth.floor(eye.z);
+		int ex = Mth.floor(end.x), ey = Mth.floor(end.y), ez = Mth.floor(end.z);
+		int sx = (int) Math.signum(dir.x), sy = (int) Math.signum(dir.y), sz = (int) Math.signum(dir.z);
+		double tdx = sx == 0 ? Double.MAX_VALUE : Math.abs(1 / dir.x), tdy = sy == 0 ? Double.MAX_VALUE : Math.abs(1 / dir.y), tdz = sz == 0 ? Double.MAX_VALUE : Math.abs(1 / dir.z);
+		double tmx = sx == 0 ? Double.MAX_VALUE : ((sx > 0 ? x + 1 - eye.x : eye.x - x) * tdx);
+		double tmy = sy == 0 ? Double.MAX_VALUE : ((sy > 0 ? y + 1 - eye.y : eye.y - y) * tdy);
+		double tmz = sz == 0 ? Double.MAX_VALUE : ((sz > 0 ? z + 1 - eye.z : eye.z - z) * tdz);
+		BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
+		for (int steps = 0; steps < 64; steps++) {
+			m.set(x, y, z);
+			if (!m.equals(eyePos) && !m.equals(skip) && solidHit(level, m, ctx, eye, end, margin)) return true;
+			if (x == ex && y == ey && z == ez) break;
+			if (tmx < tmy && tmx < tmz) {
+				x += sx;
+				tmx += tdx;
+			} else if (tmy < tmz) {
+				y += sy;
+				tmy += tdy;
+			} else {
+				z += sz;
+				tmz += tdz;
+			}
+		}
+		return false;
+	}
+
+	private boolean solidHit(ServerLevel level, BlockPos pos, CollisionContext ctx, Vec3 from, Vec3 to, double margin) {
+		if (!level.isLoaded(pos) || ac.world.unsure(pos)) return false;
+		BlockState s = level.getBlockState(pos);
+		if (s.isAir() || s.getCollisionShape(level, pos, ctx).isEmpty()) return false;
+		// their outline depends on what the player holds, which can change this tick
+		if (s.getBlock() instanceof net.minecraft.world.level.block.ScaffoldingBlock || s.getBlock() instanceof net.minecraft.world.level.block.LightBlock) return false;
+		VoxelShape outline = s.getShape(level, pos, ctx);
+		if (outline.isEmpty()) return false;
+		if (margin > 0) {
+			for (AABB b : outline.toAabbs()) {
+				AABB small = b.move(pos).deflate(margin);
+				if (small.getXsize() > 0 && small.getYsize() > 0 && small.getZsize() > 0 && small.clip(from, to).isPresent()) return true;
+			}
+			return false;
+		}
+		BlockHitResult hit = outline.clip(from, to, pos);
+		return hit != null;
+	}
+
+	public @Nullable String describe() {
+		return null;
+	}
+}

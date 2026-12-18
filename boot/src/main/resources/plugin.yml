@@ -1,0 +1,21 @@
+name: WardenWorksAntiCheat
+version: '${version}'
+main: dev.wardenworks.anticheat.boot.BootPlugin
+api-version: '1.21'
+description: Server-side anti-cheat. Checks players against vanilla movement and combat.
+authors: [WardenWorks]
+softdepend: [floodgate, Geyser-Spigot, ViaVersion]
+commands:
+  anticheat:
+    description: Anti-Cheat alerts, flagged players, info, debug, checks and reload.
+    usage: /anticheat [alerts|flagged|info <player>|debug <player>|checks|reload]
+permissions:
+  wardenworks.anticheat.alerts:
+    description: See alerts and use /anticheat.
+    default: op
+  wardenworks.anticheat.admin:
+    description: /anticheat debug and reload.
+    default: op
+  wardenworks.anticheat.bypass:
+    description: Never checked.
+    default: false

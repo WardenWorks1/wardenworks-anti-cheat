@@ -1,0 +1,243 @@
+import groovy.io.FileType
+
+plugins {
+	id 'io.papermc.paperweight.userdev' version '2.0.0-beta.24' apply false
+}
+
+/*
+ * One source tree (src/) for every Minecraft version. Lines that only fit some versions are wrapped like this:
+ *
+ *   //#if MC >= 1.21.5
+ *   int s = inv.getSelectedSlot();
+ *   //#else
+ *   int s = inv.selected;
+ *   //#endif
+ *
+ * Each version group copies src/ to build/pre/ with the other branches blanked out (line numbers stay the same) and
+ * builds it against that version's Paper. boot/ is the small plugin that picks the right build when the server starts.
+ */
+class Pre {
+	static int cmp(String a, String b) {
+		def x = a.tokenize('.').collect { it as int }, y = b.tokenize('.').collect { it as int }
+		for (int i = 0; i < Math.max(x.size(), y.size()); i++) {
+			int p = i < x.size() ? x[i] : 0, q = i < y.size() ? y[i] : 0
+			if (p != q) return p <=> q
+		}
+		return 0
+	}
+
+	static boolean test(String cond, String mc, String where) {
+		return cond.split(/\|\|/).any { part ->
+			part.split('&&').every { atom ->
+				def m = atom.trim() =~ /^MC\s*(>=|<=|==|!=|>|<)\s*([0-9.]+)$/
+				if (!m.matches()) throw new GradleException("$where: can't read condition '$atom'")
+				int c = cmp(mc, m.group(2))
+				switch (m.group(1)) {
+					case '>=': return c >= 0
+					case '<=': return c <= 0
+					case '>': return c > 0
+					case '<': return c < 0
+					case '==': return c == 0
+					default: return c != 0
+				}
+			}
+		}
+	}
+
+	/**
+	 * Plain renames, done on every line that's on for that version: [condition, regex, replacement]. Only for names
+	 * that can't mean anything else in this code.
+	 */
+	static final List<List<Object>> RENAMES = [
+		// 1.21.5 turned these packets into records
+		['MC < 1.21.5', /\.containerId\(\)/, '.getContainerId()'],
+		['MC < 1.21.5', /\.slotNum\(\)/, '.getSlotNum()'],
+		['MC < 1.21.5', /\.buttonNum\(\)/, '.getButtonNum()'],
+		['MC < 1.21.5', /\.clickType\(\)/, '.getClickType()'],
+		['MC < 1.21.5', /\.items\(\)/, '.getItems()'],
+		['MC < 1.21.5', /\.getSelectedSlot\(\)/, '.selected'],
+		['MC < 1.21.5', /\.gameMode\(\)/, '.gameMode.getGameModeForPlayer()'],
+		['MC < 1.21.5', /\.stateId\(\)/, '.getStateId()'],
+		['MC < 1.21.5', /\.snapTo\(/, '.moveTo('],
+		// 26.1 renamed the click kind
+		['MC >= 26.1', /\bClickType\b/, 'ContainerInput'],
+		['MC >= 26.1', /\.clickType\(\)/, '.containerInput()'],
+		['MC >= 26.1', /\bChunkPos\.asLong\(/, 'ChunkPos.pack('],
+		['MC >= 26.1', /\.(min|max)(Creative)?Range\(\)/, '.$1$2Reach()'],
+		// 26.2 moved the entity types to their own class and put colored items in one set per kind
+		['MC >= 26.2', /\b(?:net\.minecraft\.world\.entity\.)?EntityType\.([A-Z][A-Z_]+)\b/, 'net.minecraft.world.entity.EntityTypes.$1'],
+		['MC >= 26.2', /\bItems\.(LIME|GRAY)_DYE\b/, { m -> "Items.DYE.${m[1].toLowerCase()}()" }],
+		['MC >= 26.2', /\bItems\.GRAY_STAINED_GLASS_PANE\b/, 'Items.STAINED_GLASS_PANE.gray()'],
+	]
+
+	static String process(String text, String mc, String file) {
+		def renames = RENAMES.findAll { test(it[0], mc, file) }
+		// Each open //#if: [this branch on, some branch already taken, the block around it on]
+		def stack = []
+		def out = new StringBuilder()
+		int n = 0
+		boolean on = true
+		text.split('\n', -1).eachWithIndex { String line, int i ->
+			String t = line.trim()
+			String where = "$file:${i + 1}"
+			boolean directive = true
+			if (t.startsWith('//#if ')) {
+				boolean r = on && test(t.substring(6), mc, where)
+				stack.push([r, r, on])
+				on = r
+			} else if (t.startsWith('//#elif ')) {
+				if (stack.isEmpty()) throw new GradleException("$where: //#elif without //#if")
+				def top = stack.pop()
+				boolean r = top[2] && !top[1] && test(t.substring(8), mc, where)
+				stack.push([r, top[1] || r, top[2]])
+				on = r
+			} else if (t == '//#else') {
+				if (stack.isEmpty()) throw new GradleException("$where: //#else without //#if")
+				def top = stack.pop()
+				boolean r = top[2] && !top[1]
+				stack.push([r, true, top[2]])
+				on = r
+			} else if (t == '//#endif') {
+				if (stack.isEmpty()) throw new GradleException("$where: //#endif without //#if")
+				on = stack.pop()[2]
+			} else {
+				directive = false
+			}
+			if (n++ > 0) out.append('\n')
+			if (!directive && on) {
+				String l = line
+				renames.each { r -> l = l.replaceAll(r[1], r[2]) }
+				out.append(l)
+			}
+		}
+		if (!stack.isEmpty()) throw new GradleException("$file: //#if without //#endif")
+		return out.toString()
+	}
+}
+
+abstract class Preprocess extends DefaultTask {
+	@InputDirectory
+	@PathSensitive(PathSensitivity.RELATIVE)
+	abstract DirectoryProperty getSource()
+
+	@Input
+	abstract Property<String> getMc()
+
+	@OutputDirectory
+	abstract DirectoryProperty getTarget()
+
+	@TaskAction
+	void run() {
+		File src = source.get().asFile
+		File out = target.get().asFile
+		out.deleteDir()
+		out.mkdirs()
+		src.eachFileRecurse(FileType.FILES) { File f ->
+			String rel = src.toPath().relativize(f.toPath()).toString()
+			File dest = new File(out, rel)
+			dest.parentFile.mkdirs()
+			if (f.name.endsWith('.java') || f.name.endsWith('.json')) {
+				dest.setText(Pre.process(f.getText('UTF-8'), mc.get(), rel), 'UTF-8')
+			} else {
+				java.nio.file.Files.copy(f.toPath(), dest.toPath())
+			}
+		}
+	}
+}
+
+
+allprojects {
+	group = 'dev.wardenworks'
+	version = rootProject.property('plugin_version')
+}
+
+project(':boot') {
+	apply plugin: 'java'
+	repositories {
+		mavenCentral()
+		maven { url = 'https://repo.papermc.io/repository/maven-public/' }
+	}
+	dependencies {
+		compileOnly 'io.papermc.paper:paper-api:1.21.4-R0.1-SNAPSHOT'
+	}
+	java { toolchain.languageVersion = JavaLanguageVersion.of(21) }
+	tasks.withType(JavaCompile).configureEach { options.release = 21; options.encoding = 'UTF-8' }
+	processResources {
+		inputs.property 'version', project.version
+		filesMatching('plugin.yml') { expand version: project.version }
+	}
+}
+
+def groups = subprojects.findAll { it.name != 'boot' }
+
+configure(groups) {
+	apply plugin: 'java'
+	apply plugin: 'io.papermc.paperweight.userdev'
+	repositories {
+		mavenCentral()
+		maven { url = 'https://repo.papermc.io/repository/maven-public/' }
+	}
+	def mcVersion = project.property('minecraftVersion') as String
+	def javaVersion = project.property('javaVersion') as int
+	def preMain = tasks.register('preprocessMain', Preprocess) {
+		source = rootProject.file('src/main')
+		mc = mcVersion
+		target = layout.buildDirectory.dir('pre/main')
+	}
+	def preSelftest = tasks.register('preprocessSelftest', Preprocess) {
+		source = rootProject.file('src/selftest')
+		mc = mcVersion
+		target = layout.buildDirectory.dir('pre/selftest')
+	}
+	sourceSets {
+		main {
+			java.srcDirs = [preMain.map { it.target.dir('java') }]
+			resources.srcDirs = [preMain.map { it.target.dir('resources') }]
+		}
+		// Test bots that send real packets (legit ones must never get flagged). Never in the released jar.
+		selftest {
+			java.srcDirs = [preSelftest.map { it.target.dir('java') }]
+			compileClasspath += sourceSets.main.compileClasspath + sourceSets.main.output
+		}
+	}
+	dependencies {
+		paperweight.paperDevBundle(project.property('bundle'))
+		compileOnly project(':boot')
+	}
+	java { toolchain.languageVersion = JavaLanguageVersion.of(javaVersion) }
+	tasks.withType(JavaCompile).configureEach { options.release = javaVersion; options.encoding = 'UTF-8'; options.compilerArgs += ['-Xlint:-removal', '-Xlint:-deprecation'] }
+	jar { archiveFileName = "impl-${project.name}.jar" }
+	configurations { selftestCompileOnly.extendsFrom compileOnly }
+	tasks.register('selftestJar', Jar) {
+		archiveFileName = "impl-${project.name}-selftest.jar"
+		from sourceSets.main.output
+		from sourceSets.selftest.output
+	}
+}
+
+// Same as pluginJar with the self test inside. Start the server with -Dwardenworks.selftest=true to run it.
+tasks.register('selftestPluginJar', Jar) {
+	dependsOn ':boot:jar'
+	groups.each { dependsOn "${it.path}:selftestJar" }
+	archiveFileName = "wardenworks-anti-cheat-selftest.jar"
+	destinationDirectory = layout.buildDirectory.dir('libs')
+	from(zipTree(project(':boot').tasks.jar.archiveFile))
+	groups.each { g -> from(g.tasks.selftestJar.archiveFile) { into 'impl'; rename { "${g.name}.jar" } } }
+	// Spigot 1.21.x builds from tools/spigot.py
+	from(layout.buildDirectory.dir('spigot-selftest'))
+	manifest { attributes('paperweight-mappings-namespace': 'mojang') }
+}
+
+// The plugin jar: boot plus one build per version group under impl/.
+tasks.register('pluginJar', Jar) {
+	dependsOn ':boot:jar'
+	groups.each { dependsOn "${it.path}:jar" }
+	archiveFileName = "wardenworks-anti-cheat-${project.version}+paper-purpur-spigot-mc1.21.2-26.2.jar"
+	destinationDirectory = layout.buildDirectory.dir('libs')
+	from(zipTree(project(':boot').tasks.jar.archiveFile))
+	groups.each { g -> from(g.tasks.jar.archiveFile) { into 'impl'; rename { "${g.name}.jar" } } }
+	// Spigot 1.21.x builds from tools/spigot.py
+	from(layout.buildDirectory.dir('spigot'))
+	from(rootProject.file('LICENSE'))
+	manifest { attributes('paperweight-mappings-namespace': 'mojang') }
+}

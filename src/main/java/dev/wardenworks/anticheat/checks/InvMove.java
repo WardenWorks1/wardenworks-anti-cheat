@@ -1,0 +1,149 @@
+package dev.wardenworks.anticheat.checks;
+
+import dev.wardenworks.anticheat.core.AcPlayer;
+import dev.wardenworks.anticheat.core.Check;
+import java.util.ArrayList;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.protocol.game.ServerboundContainerClickPacket;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.player.Input;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.item.equipment.Equippable;
+
+/**
+ * Inventory clicks a vanilla client can't send.
+ * <p>
+ * InvMove: opening a screen lets go of every key on a vanilla client, and the "keys let go" packet goes out in that
+ * same tick, before any click can happen (clicks come between ticks). So a click while the keys are still held never
+ * comes from a vanilla client.
+ * <p>
+ * Auto Totem, Offhand, Chest Swap, Auto Armor and the like: the client reads its keys (hit, use, dig, swing, drop,
+ * hotbar) only with no screen open, and only inside a tick, while clicks come between ticks. So a click after one of
+ * those in the same tick, or one of those after a click with no close in between, means the click came with no
+ * screen. A click after is refused; a click before gets undone (player inventory only) and the key action dropped.
+ */
+public final class InvMove {
+	private final AcPlayer ac;
+	private int streak;
+	private long checkedTick = -1;
+	private boolean dropping;
+	/** Client ticks one of our menus has surely been open. */
+	private int menuTicks;
+	/** The player's inventory before this tick's first click, to undo it. Not kept when an item left the inventory. */
+	private final ArrayList<ItemStack> before = new ArrayList<>(46);
+	private ItemStack beforeCarried = ItemStack.EMPTY;
+	private boolean canUndo;
+
+	public InvMove(AcPlayer ac) {
+		this.ac = ac;
+	}
+
+	private boolean walking() {
+		Input in = ac.movement.input();
+		return (in.forward() || in.backward() || in.left() || in.right() || in.jump()) && ac.clientLoaded && !ac.player().isPassenger();
+	}
+
+	/** A container click. Returns true to drop it. */
+	public boolean click(ServerboundContainerClickPacket p) {
+		AcPlayer.Group g = ac.group;
+		ServerPlayer pl = ac.player();
+		String type = clickType(p);
+		if (g.acted != null && !ac.mightBeSpectator()
+				&& ac.flag(Check.INVENTORY, type, 1, "moved items right after " + g.acted + " in the same tick, so no inventory was open")) {
+			pl.containerMenu.sendAllDataToRemote();
+			return true;
+		}
+		if (!g.clickOpen) {
+			g.clickOpen = true;
+			g.clickSafe = ac.screensSettled();
+			g.clickSeq = ac.screenSeq();
+			g.clickType = type;
+			remember(p.containerId());
+		}
+		if (p.clickType() == ClickType.THROW || p.slotNum() == AbstractContainerMenu.SLOT_CLICKED_OUTSIDE || p.clickType() == ClickType.CLONE) canUndo = false;
+
+		g.clicked = true;
+		if (!walking()) return false;
+		if (checkedTick != ac.clientTicks) {
+			checkedTick = ac.clientTicks;
+			dropping = ac.flag(Check.INVMOVE, "Inventory Move", 1, "clicked in an inventory while walking" + (streak > 0 ? " (" + (streak + 1) + " ticks)" : ""));
+		}
+		if (dropping) pl.containerMenu.sendAllDataToRemote();
+		return dropping;
+	}
+
+	/** A key action came after this tick's click with no close: the click had no screen. True to drop the action. */
+	public boolean keysWithScreen(String what) {
+		AcPlayer.Group g = ac.group;
+		if (!ac.flag(Check.INVENTORY, g.clickType, 1, what + " right after moving items, so no inventory was open")) return false;
+		g.clickOpen = false;
+		undo();
+		return true;
+	}
+
+	private void remember(int containerId) {
+		ServerPlayer pl = ac.player();
+		before.clear();
+		canUndo = containerId == 0 && pl.containerMenu == pl.inventoryMenu;
+		if (!canUndo) return;
+		for (var slot : pl.inventoryMenu.slots) before.add(slot.getItem().copy());
+		beforeCarried = pl.inventoryMenu.getCarried().copy();
+	}
+
+	/** Puts the inventory back how it was before this tick's clicks, and shows the client. */
+	private void undo() {
+		ServerPlayer pl = ac.player();
+		AbstractContainerMenu m = pl.containerMenu;
+		if (canUndo && m == pl.inventoryMenu && before.size() == m.slots.size()) {
+			for (int i = 0; i < before.size(); i++) m.getSlot(i).set(before.get(i).copy());
+			m.setCarried(beforeCarried.copy());
+		}
+		canUndo = false;
+		m.sendAllDataToRemote();
+	}
+
+	/** What the click looks like it's for, from the slot and the items in it. */
+	private String clickType(ServerboundContainerClickPacket p) {
+		ServerPlayer pl = ac.player();
+		AbstractContainerMenu m = pl.containerMenu;
+		int slot = p.slotNum();
+		ItemStack in = slot >= 0 && slot < m.slots.size() ? m.getSlot(slot).getItem() : ItemStack.EMPTY;
+		ItemStack carried = m.getCarried();
+		ItemStack swapped = p.clickType() == ClickType.SWAP && p.buttonNum() >= 0 && p.buttonNum() < 9 ? pl.getInventory().getItem(p.buttonNum())
+				: p.clickType() == ClickType.SWAP && p.buttonNum() == 40 ? pl.getOffhandItem() : ItemStack.EMPTY;
+		if (p.containerId() != 0) return p.clickType() == ClickType.QUICK_MOVE ? "Chest Stealer" : "Inventory Click";
+		if (p.clickType() == ClickType.THROW) return "Inventory Cleaner";
+		boolean totem = in.is(Items.TOTEM_OF_UNDYING) || carried.is(Items.TOTEM_OF_UNDYING) || swapped.is(Items.TOTEM_OF_UNDYING);
+		boolean offhand = slot == 45 || p.clickType() == ClickType.SWAP && p.buttonNum() == 40;
+		if (totem) return "Auto Totem";
+		if (offhand) return "Offhand";
+		EquipmentSlot wear = wornIn(in);
+		if (wear == null) wear = wornIn(carried);
+		if (slot == 6 || wear == EquipmentSlot.CHEST) {
+			if (in.is(Items.ELYTRA) || carried.is(Items.ELYTRA) || slot == 6) return "Chest Swap";
+		}
+		if (slot >= 5 && slot <= 8 || wear != null && wear.getType() == EquipmentSlot.Type.HUMANOID_ARMOR) return "Auto Armor";
+		return "Inventory Click";
+	}
+
+	private static EquipmentSlot wornIn(ItemStack s) {
+		Equippable e = s.get(DataComponents.EQUIPPABLE);
+		return e == null ? null : e.slot();
+	}
+
+	public void tickEnd() {
+		if (ac.group.clicked && walking()) streak++;
+		else streak = 0;
+		// The screen lets go of every key when it opens; the "let go" packet can take one more tick.
+		if (ac.menuOpen()) {
+			menuTicks++;
+			if (menuTicks >= 3 && walking() && ac.flag(Check.INVMOVE, "Inventory Move", 1, "walked with a menu open")) ac.player().closeContainer();
+		} else {
+			menuTicks = 0;
+		}
+	}
+}
