@@ -372,6 +372,33 @@ final class Scenarios {
 			};
 			r.check(() -> !r.level.getBlockState(r.at(0, 0, 2)).isAir() ? "the stone never got broken" : null);
 		}));
+		l.add(new Scenario("dig_resume_insta", 160, r -> {
+			// stops halfway through an iron block, insta mines a few stones (haste), then holds the button on the
+			// iron block again: insta mined blocks don't change the client's dig spot, so it finishes with no start
+			r.set(0, 0, 2, Blocks.IRON_BLOCK);
+			r.set(1, 0, 2, Blocks.STONE);
+			r.set(-1, 0, 2, Blocks.STONE);
+			r.set(1, 1, 2, Blocks.STONE);
+			r.set(-1, 1, 2, Blocks.STONE);
+			Bot b = r.bot("", 0.5, 0, 0.5, 0, 60, 15);
+			b.player.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.NETHERITE_PICKAXE));
+			b.player.addEffect(new MobEffectInstance(dev.wardenworks.anticheat.platform.Fx.HASTE, 20 * 60, 19));
+			int[][] stones = {{1, 0}, {-1, 0}, {1, 1}, {-1, 1}};
+			b.script = (bb, t) -> {
+				int k = (t - 20) / 4;
+				if (t >= 20 && t < 36 && (t - 20) % 4 == 0) {
+					bb.lookAt(r.v(stones[k][0] + 0.5, stones[k][1] + 0.5, 2));
+					bb.startDig(r.at(stones[k][0], stones[k][1], 2), Direction.NORTH);
+					return;
+				}
+				if (t < 20 || t >= 40) bb.lookAt(r.v(0.5, 0.5, 2));
+				if (t == 10) bb.startDig(r.at(0, 0, 2), Direction.NORTH);
+				if (t == 11) bb.abortDig();
+				if (t == 44) bb.resumeDig();
+			};
+			r.check(() -> !r.level.getBlockState(r.at(0, 0, 2)).isAir() ? "the iron block never got broken"
+					: !r.level.getBlockState(r.at(1, 0, 2)).isAir() ? "the stones never got insta mined" : null);
+		}));
 		l.add(new Scenario("dig_gravel", 260, r -> {
 			// digs a gravel column by hand: each piece falls into the same spot and gets finished with no new start
 			r.fill(0, 0, 2, 0, 4, 2, Blocks.GRAVEL);

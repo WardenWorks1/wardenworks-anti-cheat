@@ -52,8 +52,12 @@ public final class Blocks {
 	 * tick it counts up from 0 there. It keeps that spot after stopping or finishing, and when it points at it again
 	 * (it fell into its own hole, gravel dropped in) it finishes it without a new start, once it dug it again.
 	 */
-	private final BlockPos[] memPos = new BlockPos[2];
-	private final long[] memFrom = new long[2];
+	// The client keeps its dig spot until it starts a block it doesn't break right away: insta mined blocks in
+	// between leave it alone, so it can come back and finish an old spot with no new start. With only 2 spots, a few
+	// insta mined stones (haste) pushed it out and that flagged Instant Rebreak. Finishing one still takes a full dig.
+	private static final int MEM = 16;
+	private final BlockPos[] memPos = new BlockPos[MEM];
+	private final long[] memFrom = new long[MEM];
 
 	public Blocks(AcPlayer ac) {
 		this.ac = ac;
@@ -340,11 +344,14 @@ public final class Blocks {
 	}
 
 	private void remember(BlockPos pos, long from) {
-		if (!pos.equals(memPos[0])) {
-			memPos[1] = memPos[0];
-			memFrom[1] = memFrom[0];
-			memPos[0] = pos.immutable();
+		int i = mem(pos);
+		if (i < 0) i = MEM - 1;
+		// newest first
+		for (int j = i; j > 0; j--) {
+			memPos[j] = memPos[j - 1];
+			memFrom[j] = memFrom[j - 1];
 		}
+		memPos[0] = pos.immutable();
 		memFrom[0] = from;
 	}
 
@@ -543,7 +550,8 @@ public final class Blocks {
 	 */
 	private java.util.List<AABB> walls(Vec3[] eyes, BlockPos target) {
 		java.util.ArrayList<AABB> out = new java.util.ArrayList<>(4);
-		if (ac.awaitingTeleport() || ac.movement.following()) return out;
+		// riding: the client's spot comes from the vehicle and can be a bit off from ours
+		if (ac.awaitingTeleport() || ac.movement.following() || ac.player().isPassenger()) return out;
 		ServerPlayer pl = ac.player();
 		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
 		AABB area = new AABB(target);
@@ -563,7 +571,9 @@ public final class Blocks {
 					if (st.isAir() || st.getCollisionShape(level, m, ctx).isEmpty()) continue;
 					if (st.getBlock() instanceof net.minecraft.world.level.block.ScaffoldingBlock || st.getBlock() instanceof net.minecraft.world.level.block.LightBlock) continue;
 					for (AABB b : st.getShape(level, m, ctx).toAabbs()) {
-						AABB small = b.move(m).deflate(0.02);
+						// The look ray has to go well into a wall to count. Just clipping a corner or an edge (0.02 did)
+						// flagged legit clicks: the client's eye can be a hair off from ours. Ghost hand goes right through.
+						AABB small = b.move(m).deflate(0.08);
 						if (small.getXsize() > 0 && small.getYsize() > 0 && small.getZsize() > 0) out.add(small);
 					}
 				}
