@@ -420,6 +420,41 @@ final class Scenarios {
 			b.player.getFoodData().setFoodLevel(5);
 			b.script = (bb, t) -> bb.press(t % 50 < 40, false, false, false, t % 31 == 0, false, true);
 		}));
+		l.add(new Scenario("hungry_worldchange", 300, r -> {
+			// too hungry to sprint, then to the Nether and back: the new client player has full food (and sprints)
+			// until the server sends the real food again
+			net.minecraft.server.level.ServerLevel nether = r.level.getServer().getLevel(net.minecraft.world.level.Level.NETHER);
+			org.bukkit.World overBw = bukkitWorld(r.level), netherBw = nether == null ? null : bukkitWorld(nether);
+			boolean[] went = new boolean[1];
+			Bot b = r.bot("", 0.5, 0, -15.5, 0, 60, 15);
+			b.player.getFoodData().setFoodLevel(5);
+			b.player.getFoodData().setSaturation(0);
+			if (nether != null) {
+				// a closed stone tunnel at y 100 (no lava or mobs getting in)
+				int x = r.o.getX(), z = r.o.getZ();
+				for (int dx = -4; dx <= 4; dx++) {
+					for (int dy = 99; dy <= 104; dy++) {
+						for (int dz = -22; dz <= 22; dz++) {
+							boolean inside = Math.abs(dx) <= 3 && dy >= 101 && dy <= 103 && Math.abs(dz) <= 21;
+							nether.setBlock(new BlockPos(x + dx, dy, z + dz), inside ? Blocks.AIR.defaultBlockState() : Blocks.STONE.defaultBlockState(), 2);
+						}
+					}
+				}
+			}
+			b.script = (bb, t) -> {
+				bb.press(true, false, false, false, false, false, true);
+				if (bb.player.level() == nether) went[0] = true;
+				if (overBw == null || netherBw == null) return;
+				org.bukkit.entity.Player me = org.bukkit.Bukkit.getPlayer(bb.player.getUUID());
+				if (me == null) return;
+				if (t == 40 || t == 170) me.teleport(new org.bukkit.Location(netherBw, r.o.getX() + 0.5, 101, r.o.getZ() - 18.5, 0, 0));
+				if (t == 110 || t == 240) {
+					Vec3 back = r.v(0.5, 0, -15.5);
+					me.teleport(new org.bukkit.Location(overBw, back.x, back.y, back.z, 0, 0));
+				}
+			};
+			r.check(() -> nether == null || overBw == null || netherBw == null ? "no Nether world to go to" : !went[0] ? "never got to the Nether" : null);
+		}));
 		l.add(new Scenario("blind_sprint", 200, r -> {
 			Bot b = r.bot("", 0.5, 0, -15.5, 0, 60, 15);
 			b.player.addEffect(new MobEffectInstance(MobEffects.BLINDNESS, 20 * 60, 0));
@@ -2069,5 +2104,16 @@ final class Scenarios {
 			}
 			return new Vec3(st[0], st[1], st[2]);
 		};
+	}
+
+	/** The Bukkit world behind a level (CraftWorld.getHandle by reflection: Spigot puts CraftBukkit in a versioned package). */
+	static @org.jetbrains.annotations.Nullable org.bukkit.World bukkitWorld(net.minecraft.server.level.ServerLevel level) {
+		for (org.bukkit.World w : org.bukkit.Bukkit.getWorlds()) {
+			try {
+				if (w.getClass().getMethod("getHandle").invoke(w) == level) return w;
+			} catch (ReflectiveOperationException ignored) {
+			}
+		}
+		return null;
 	}
 }

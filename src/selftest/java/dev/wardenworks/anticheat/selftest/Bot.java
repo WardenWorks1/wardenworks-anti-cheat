@@ -749,6 +749,8 @@ final class Bot {
 		player = server.getPlayerList().getPlayer(uuid);
 		if (player == null) return;
 		body = new ClientBody(player);
+		// a new LocalPlayer has full food until the server sends the real food again
+		food = 20;
 		loaded = false;
 		gotPosition = false;
 		dead = false;

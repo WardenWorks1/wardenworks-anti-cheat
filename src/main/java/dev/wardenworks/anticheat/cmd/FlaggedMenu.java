@@ -142,6 +142,18 @@ public final class FlaggedMenu extends ChestMenu {
 		OPEN.remove(this);
 	}
 
+	/**
+	 * Vanilla drops every menu click from a spectator before the menu sees it, so shift-click teleport did nothing
+	 * in spectator mode. We take clicks in this menu ourselves then. True if it was one (drop the packet).
+	 */
+	public static boolean spectatorClick(ServerPlayer pl, net.minecraft.network.protocol.game.ServerboundContainerClickPacket p) {
+		if (!pl.isSpectator() || !(pl.containerMenu instanceof FlaggedMenu m) || m.containerId != p.containerId()) return false;
+		m.clicked(p.slotNum(), p.buttonNum(), p.clickType(), pl);
+		// the client moved the item in its view: put it back
+		if (pl.containerMenu == m) m.sendAllDataToRemote();
+		return true;
+	}
+
 	@Override
 	public void clicked(int slot, int button, ClickType type, Player player) {
 		// never call super: nothing moves, the client gets the real view back
@@ -177,13 +189,22 @@ public final class FlaggedMenu extends ChestMenu {
 		viewer.closeContainer();
 		if (type == ClickType.QUICK_MOVE) {
 			if (target == null) viewer.sendSystemMessage(prefix().append(gray(e.name + " isn't online.")));
-			else s.getCommands().performPrefixedCommand(viewer.createCommandSourceStack(), "tp @s " + target.getScoreboardName());
+			else teleport(viewer, target);
 		} else if (button == 1) {
 			if (target == null) viewer.sendSystemMessage(prefix().append(gray(e.name + " isn't online.")));
 			else s.getCommands().performPrefixedCommand(viewer.createCommandSourceStack(), "anticheat info " + target.getScoreboardName());
 		} else {
 			recent(e);
 		}
+	}
+
+	/**
+	 * Straight through Bukkit, not /tp: another plugin may own /tp (Essentials won't take @s), and staff with only
+	 * the alerts permission couldn't use it.
+	 */
+	private static void teleport(ServerPlayer viewer, ServerPlayer target) {
+		org.bukkit.entity.Player me = org.bukkit.Bukkit.getPlayer(viewer.getUUID()), them = org.bukkit.Bukkit.getPlayer(target.getUUID());
+		if (me != null && them != null) me.teleport(them, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.COMMAND);
 	}
 
 	/** The last few flags in chat. */

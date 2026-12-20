@@ -373,12 +373,38 @@ public final class Blocks {
 		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
 		BlockState s = level.getBlockState(pos);
 		if (s.isAir()) return 1;
+		// With Anti-ESP on, a block the player can't see yet is fake stone on the client (deepslate below y 0,
+		// netherrack, end stone), and it digs at that speed until the real block gets there. Ore under fake stone
+		// breaks twice as fast as the real ore, which flagged Fast Break.
+		BlockState fake = dev.wardenworks.anticheat.world.ClientWorld.antiEspHolds() ? antiEspFill(level, pos) : null;
 		boolean ground = pl.onGround();
 		float a = s.getDestroyProgress(pl, level, pos);
 		pl.setOnGround(true);
 		float b = s.getDestroyProgress(pl, level, pos);
+		if (fake != null) {
+			b = Math.max(b, fake.getDestroyProgress(pl, level, pos));
+			pl.setOnGround(false);
+			b = Math.max(b, fake.getDestroyProgress(pl, level, pos));
+		}
 		pl.setOnGround(ground);
 		return Math.max(a, b);
+	}
+
+	private static java.lang.reflect.Method getWorld;
+
+	/** The block Anti-ESP sends in place of hidden ones here (its Caves.fill): by the world's environment and y. */
+	private static @org.jetbrains.annotations.Nullable BlockState antiEspFill(ServerLevel level, BlockPos pos) {
+		org.bukkit.World.Environment env = org.bukkit.World.Environment.NORMAL;
+		try {
+			// CraftWorld sits in a versioned package on Spigot, so it's reached through reflection
+			if (getWorld == null) getWorld = level.getClass().getMethod("getWorld");
+			if (getWorld.invoke(level) instanceof org.bukkit.World w) env = w.getEnvironment();
+		} catch (ReflectiveOperationException | RuntimeException e) {
+			return null;
+		}
+		if (env == org.bukkit.World.Environment.NETHER) return net.minecraft.world.level.block.Blocks.NETHERRACK.defaultBlockState();
+		if (env == org.bukkit.World.Environment.THE_END) return net.minecraft.world.level.block.Blocks.END_STONE.defaultBlockState();
+		return pos.getY() < 0 ? net.minecraft.world.level.block.Blocks.DEEPSLATE.defaultBlockState() : net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
 	}
 
 	/** Gives the client the real blocks back and confirms its action, so nothing is left half done. */

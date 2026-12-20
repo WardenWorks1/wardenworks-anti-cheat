@@ -40,6 +40,8 @@ public final class Incoming {
 	public static boolean before(ServerGamePacketListenerImpl l, Packet<?> packet) {
 		AcPlayer ac = AntiCheat.of(l);
 		try {
+			// clicks in /anticheat flagged from a spectator, which vanilla would drop
+			if (packet instanceof ServerboundContainerClickPacket c && dev.wardenworks.anticheat.cmd.FlaggedMenu.spectatorClick(l.player, c)) return true;
 			if (!AntiCheat.config.enabled) {
 				// keep the ping bookkeeping right so turning it back on works
 				if (packet instanceof ServerboundPongPacket p) ac.pong(p);

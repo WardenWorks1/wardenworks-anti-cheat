@@ -103,13 +103,31 @@ public final class Lag {
 	 */
 	public boolean pong(int id, long arrivedNanos) {
 		if ((id & ID_MASK) != ID_BASE) return false;
-		long[] p = pending.peek();
-		if (p == null || (id & 0xFFFF) != (p[0] & 0xFFFF)) {
-			ac.flag(Check.PONG, "Ping Spoof", 1, p == null ? "pong for a ping we never sent" : "pong out of order (" + (id & 0xFFFF) + ", expected " + (p[0] & 0xFFFF) + ")");
+		// Pongs come back in order. One for a later ping means the client never got the ones before it (another
+		// plugin dropped or held them back), but it got everything sent before this one. Flagging that as Ping Spoof
+		// kicked legit players: one lost ping made every pong after it "out of order".
+		int skip = 0;
+		boolean found = false;
+		for (long[] q : pending) {
+			if ((id & 0xFFFF) == (q[0] & 0xFFFF)) {
+				found = true;
+				break;
+			}
+			skip++;
+		}
+		if (!found) {
+			// one we haven't sent yet: a real client can't answer that (it's guessing the next number to fake no lag)
+			int i = id & 0xFFFF, back = (sent - i) & 0xFFFF;
+			boolean past = sent < 0x10000 ? i < sent : back != 0 && back <= 0x8000;
+			if (!past) ac.flag(Check.PONG, "Ping Spoof", 1, "pong for a ping we never sent");
+			// otherwise one we already passed (held back and sent late): nothing new in it
 			return true;
 		}
-		pending.poll();
-		confirmed++;
+		long[] p = null;
+		for (int i = 0; i <= skip; i++) {
+			p = pending.poll();
+			confirmed++;
+		}
 		long ms = Math.max(0, (arrivedNanos - p[1]) / 1_000_000L);
 		lastRttMs = ms;
 		rttMs = rttMs < 0 ? ms : rttMs * 0.8 + ms * 0.2;

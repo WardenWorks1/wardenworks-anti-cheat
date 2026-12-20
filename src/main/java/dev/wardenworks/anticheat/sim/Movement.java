@@ -309,6 +309,23 @@ public final class Movement {
 		return why != null && ac.flag(Check.SPRINT, why.equals("blind") ? "Blind Sprint" : "Hungry Sprint", 1, "started sprinting while " + why);
 	}
 
+	/** Client tick since when the client has surely been too hungry to sprint, or -1. */
+	private long hungrySince = -1;
+
+	/**
+	 * Too hungry to sprint for a few ticks already. Right when the food drops to 6 the client still has a tick of
+	 * sprint speed (its speed is from the tick before), so the first ticks get some slack. A client that keeps
+	 * sprinting while hungry still gets caught right after.
+	 */
+	private boolean hungryForSure() {
+		if (!food.surely(f -> f <= 6)) {
+			hungrySince = -1;
+			return false;
+		}
+		if (hungrySince < 0) hungrySince = ac.clientTicks;
+		return ac.clientTicks - hungrySince >= 3;
+	}
+
 	private @Nullable String cantSprint() {
 		if (riding() || ac.mightBeSpectator()) return null;
 		if (food.surely(f -> f <= 6) && !ac.abilities.maybe(a -> a.mayfly())) return "too hungry";
@@ -658,6 +675,9 @@ public final class Movement {
 	public void newClientPlayer() {
 		sentKnown = false;
 		groundKnown = false;
+		// The new client player starts with full food (and can sprint) until the server sends the real food again.
+		// Without this, a hungry player who sprinted right after changing worlds got flagged for Keep Sprint.
+		food.sent(20, ac.lag.stamp());
 	}
 
 	/** The spot of the client's last movement packet, whether the server took it or not. */
@@ -847,7 +867,7 @@ public final class Movement {
 		SimPlayer.Fly[] flies = gFly == null ? new SimPlayer.Fly[] {SimPlayer.Fly.NONE}
 				: gFly ? new SimPlayer.Fly[] {SimPlayer.Fly.ON} : new SimPlayer.Fly[] {SimPlayer.Fly.OFF, SimPlayer.Fly.NONE};
 		boolean sprint = sprintFor(s);
-		plan.hungry = food.surely(f -> f <= 6);
+		plan.hungry = hungryForSure();
 		plan.trustCollision = trustCollision;
 		double allow = allowance(pl, s);
 		if (warmup > 0) allow += warmup == WARMUP ? 4.0 : 0.5;
@@ -1154,12 +1174,16 @@ public final class Movement {
 	 * How far past what we allow. Mobs pushing you only push sideways (Entity.push), so that part of the allowance
 	 * never covers going up or down: someone who ignores knockback next to a mob farm still misses the lift.
 	 */
+	private static final double PUSH_SLACK = 0.03;
+
 	private double excess(@Nullable Vec3 claimed, Vec3 pred, double off, double allow) {
 		// no position in the packet: it says it stayed where it was last
 		Vec3 at = claimed != null ? claimed : clientLast;
 		if (at == null || allowSide <= 0) return off - allow;
 		Vec3 d = at.subtract(pred);
-		double side = pushers.isEmpty() ? Math.max(0, Math.sqrt(d.x * d.x + d.z * d.z) - allow) : pushExcess(d.x, d.z, allow - allowSide);
+		// A little room any way while something pushes: the client sees mobs a bit off from where we think, and the
+		// speed a push left carries into the next ticks. Misses of about 0.01 next to mobs flagged No Push.
+		double side = pushers.isEmpty() ? Math.max(0, Math.sqrt(d.x * d.x + d.z * d.z) - allow) : pushExcess(d.x, d.z, allow - allowSide + PUSH_SLACK);
 		double up = Math.max(0, Math.abs(d.y) - (allow - allowSide));
 		// pushed onto a slab or a stair: a step up, but only onto something it stands on
 		if (up > 0 && d.y > 0 && d.y <= 0.6 + allow - allowSide && sim != null

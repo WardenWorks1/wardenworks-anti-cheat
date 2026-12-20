@@ -77,7 +77,7 @@ public final class ClientWorld {
 	private static long antiEspCheckedAt = Long.MIN_VALUE;
 
 	/** Is Anti-ESP's Paper plugin on? Looked up once a second. */
-	private static boolean antiEspHolds() {
+	public static boolean antiEspHolds() {
 		long now = dev.wardenworks.anticheat.core.AntiCheat.serverTicks;
 		if (now < antiEspCheckedAt || now - antiEspCheckedAt >= 20) {
 			antiEspCheckedAt = now;
