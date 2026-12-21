@@ -35,6 +35,7 @@ public final class ClientBody {
 	}
 
 	public void tick() {
+		p.fitEpoch++; // blocks may have changed
 		p.clientTick(plan);
 	}
 

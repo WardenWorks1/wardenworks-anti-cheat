@@ -257,6 +257,118 @@ final class Bot {
 	/** The movement check's time on this bot, and the ticks it checked (set when it leaves). */
 	long checkNanos, checkTicks;
 
+	/** Blocks this client still has though the server changed them: the update isn't here yet. */
+	private final java.util.HashMap<BlockPos, BlockState> stale = new java.util.HashMap<>();
+
+	/** The server changes a block, and the client keeps the old one until the packet about it gets here. */
+	void change(BlockPos pos, BlockState to) {
+		BlockState old = level().getBlockState(pos);
+		if (old == to) return;
+		stale.putIfAbsent(pos.immutable(), old);
+		level().setBlock(pos, to, 3);
+	}
+
+	/** The same for something that changes a lot of blocks at once, like an explosion. */
+	void changes(BlockPos from, BlockPos to, Runnable what) {
+		java.util.HashMap<BlockPos, BlockState> before = new java.util.HashMap<>();
+		for (BlockPos p : BlockPos.betweenClosed(from, to)) before.put(p.immutable(), level().getBlockState(p));
+		what.run();
+		before.forEach((p, s) -> {
+			if (level().getBlockState(p) != s) stale.putIfAbsent(p, s);
+		});
+	}
+
+	private void gotBlock(BlockPos pos, BlockState s) {
+		if (level().getBlockState(pos) == s) stale.remove(pos);
+		else stale.put(pos.immutable(), s);
+	}
+
+	/** Swaps the client's old blocks into the world, and back. The bots' ticks run on the server thread, nobody else sees it. */
+	private void swapStale() {
+		for (var e : stale.entrySet()) {
+			BlockPos p = e.getKey();
+			var chunk = level().getChunk(p.getX() >> 4, p.getZ() >> 4);
+			var section = chunk.getSection(chunk.getSectionIndex(p.getY()));
+			e.setValue(section.setBlockState(p.getX() & 15, p.getY() & 15, p.getZ() & 15, e.getValue(), false));
+		}
+	}
+
+	/** Stands in for Anti-ESP's Paper plugin: it holds block packets until its next tick, and the anti-cheat reads its covered blocks. */
+	static final class AntiEsp {
+		final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<long[][]> covered = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+		/** Opened up blocks stay covered for this many ticks, until the player got a look at them. */
+		int hideTicks;
+		private final java.util.ArrayDeque<Packet<?>> held = new java.util.ArrayDeque<>();
+		private final java.util.LinkedHashMap<BlockPos, Integer> hidden = new java.util.LinkedHashMap<>();
+	}
+
+	@Nullable AntiEsp esp;
+
+	/** Main thread: a packet past the anti-cheat's hook, on its way through Anti-ESP. */
+	void passAntiEsp(Packet<?> p) {
+		if (esp != null && (p instanceof net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket
+				|| p instanceof net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket
+				|| p instanceof net.minecraft.network.protocol.game.ClientboundBlockChangedAckPacket
+				|| p instanceof net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket)) {
+			synchronized (esp.held) {
+				esp.held.add(p);
+			}
+			return;
+		}
+		fromServer(p);
+	}
+
+	/** Anti-ESP's own tick: lets the held packets go (new holes still as stone), then shows what the player sees by now. */
+	void antiEspTick() {
+		if (esp == null || left) return;
+		var it = esp.hidden.entrySet().iterator();
+		while (it.hasNext()) {
+			var e = it.next();
+			if (e.getValue() > 0) {
+				e.setValue(e.getValue() - 1);
+				continue;
+			}
+			it.remove();
+			cover(e.getKey(), false);
+			fromServer(new net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket(e.getKey(), level().getBlockState(e.getKey())));
+		}
+		synchronized (esp.held) {
+			Packet<?> p;
+			while ((p = esp.held.poll()) != null) {
+				if (esp.hideTicks <= 0) {
+					fromServer(p);
+				} else if (p instanceof net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket b) {
+					hideOrSend(b.getPos(), b.getBlockState());
+				} else if (p instanceof net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket s) {
+					s.runUpdates((pos, st) -> hideOrSend(pos.immutable(), st));
+				} else {
+					fromServer(p);
+				}
+			}
+		}
+	}
+
+	private void hideOrSend(BlockPos pos, BlockState s) {
+		if (s.isAir()) {
+			cover(pos, true);
+			esp.hidden.put(pos, esp.hideTicks - 1);
+		} else {
+			fromServer(new net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket(pos, s));
+		}
+	}
+
+	private void cover(BlockPos p, boolean on) {
+		long key = (p.getX() >> 4) & 0xFFFFFFFFL | ((long) (p.getZ() >> 4) & 0xFFFFFFFFL) << 32;
+		long[][] c = esp.covered.get(key);
+		c = c == null ? new long[level().getSectionsCount()][] : c.clone();
+		int s = (p.getY() >> 4) - (level().getMinY() >> 4), i = (p.getY() & 15) << 8 | (p.getZ() & 15) << 4 | (p.getX() & 15);
+		// sections are never changed in place, like Anti-ESP's
+		c[s] = c[s] == null ? new long[64] : c[s].clone();
+		if (on) c[s][i >>> 6] |= 1L << i;
+		else c[s][i >>> 6] &= ~(1L << i);
+		esp.covered.put(key, c);
+	}
+
 	void leave() {
 		if (left) return;
 		left = true;
@@ -413,7 +525,12 @@ final class Bot {
 		double vyBefore = s.getDeltaMovement().y;
 		boolean groundBefore = s.onGround();
 		if (cheats.beforeTick != null && ticks - lastTeleportTick > cheats.pauseAfterSetback) cheats.beforeTick.accept(this);
-		body.tick();
+		swapStale();
+		try {
+			body.tick();
+		} finally {
+			swapStale();
+		}
 		boolean landedStop = flyingBefore && !s.getAbilities().flying && !flyToggled;
 		if (cheats.afterTick != null && ticks - lastTeleportTick > cheats.pauseAfterSetback) cheats.afterTick.accept(this);
 		remember(s, posBefore, vyBefore, groundBefore);
@@ -585,6 +702,8 @@ final class Bot {
 			}
 			case net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket ch -> chunksGot.add(net.minecraft.world.level.ChunkPos.asLong(ch.getX(), ch.getZ()));
 			case net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket fc -> chunksGot.remove(net.minecraft.world.level.ChunkPos.asLong(dev.wardenworks.anticheat.platform.V.x(fc.pos()), dev.wardenworks.anticheat.platform.V.z(fc.pos())));
+			case net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket b -> gotBlock(b.getPos(), b.getBlockState());
+			case net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket s -> s.runUpdates(this::gotBlock);
 			case ClientboundPlayerPositionPacket t -> teleport(t);
 			case ClientboundPlayerRotationPacket r -> {
 				SimPlayer s = body.p;

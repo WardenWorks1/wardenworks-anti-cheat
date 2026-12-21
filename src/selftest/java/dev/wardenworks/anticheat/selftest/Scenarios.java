@@ -271,6 +271,17 @@ final class Scenarios {
 				w.tick(bb, t);
 			};
 		}));
+		// the ground goes away under a player over and over (a pickaxe plugin that takes several blocks, a friend
+		// digging): the client keeps the old blocks until it hears about it, with and without Anti-ESP holding that back
+		l.add(new Scenario("dug_out", 260, r -> dugOut(r, 160, 40, -1, false)));
+		l.add(new Scenario("dug_out_esp", 260, r -> dugOut(r, 120, 30, 0, false)));
+		l.add(new Scenario("dug_out_esp_hide", 260, r -> dugOut(r, 100, 25, 1, false)));
+		l.add(new Scenario("dug_out_esp_crystals", 260, r -> dugOut(r, 150, 40, 2, true)));
+		// crystals going off next to a player between pillars, one or two at a time: the push throws them into blocks
+		// that are gone on the server but not on their client yet
+		l.add(new Scenario("crater", 300, r -> crater(r, 150, 40, -1, 3)));
+		l.add(new Scenario("crater_far", 300, r -> crater(r, 260, 60, -1, 4)));
+		l.add(new Scenario("crater_esp", 300, r -> crater(r, 120, 30, 1, 5)));
 		l.add(new Scenario("teleports", 300, r -> {
 			Bot b = r.bot("", 0.5, 0, 0.5, 0, 100, 30);
 			Bot.Script w = wander(r, 9);
@@ -1996,6 +2007,59 @@ final class Scenarios {
 	}
 
 	// ------------------------------------------------------------ building blocks for scenarios
+
+	/** Crystals going off next to a player who walks between dirt pillars, up to 3 at once. hide: see dugOut. */
+	private static void crater(Run r, int ping, int jitter, int hide, long seed) {
+		Random rnd = new Random(seed);
+		for (int x = -12; x <= 12; x++)
+			for (int z = -12; z <= 12; z++)
+				if (rnd.nextFloat() < 0.3 && Math.abs(x) + Math.abs(z) > 1) r.fill(x, 0, z, x, rnd.nextInt(3), z, Blocks.DIRT);
+		Bot b = r.bot("", 0.5, 0, 0.5, 0, ping, jitter);
+		b.player.addEffect(new MobEffectInstance(dev.wardenworks.anticheat.platform.Fx.RESISTANCE, 20 * 60, 4));
+		if (hide >= 0) {
+			b.esp = new Bot.AntiEsp();
+			b.esp.hideTicks = hide;
+		}
+		Bot.Script w = wander(r, seed);
+		b.script = (bb, t) -> {
+			w.tick(bb, t);
+			if (t < 30 || t % 11 != 0 || t > 270) return;
+			for (int n = rnd.nextInt(3); n >= 0; n--) {
+				Vec3 at = bb.player.position().add(rnd.nextDouble() * 6 - 3, 0.5 + rnd.nextDouble(), rnd.nextDouble() * 6 - 3);
+				BlockPos p = BlockPos.containing(at);
+				bb.changes(p.offset(-8, -8, -8), p.offset(8, 8, 8), () -> r.level.explode(null, at.x, at.y, at.z, 6.0F, net.minecraft.world.level.Level.ExplosionInteraction.BLOCK));
+			}
+		};
+	}
+
+	/** Walks around on a stone tower that gets dug out from under it. hide: ticks Anti-ESP hides new holes, -1 for no Anti-ESP. */
+	private static void dugOut(Run r, int ping, int jitter, int hide, boolean crystals) {
+		r.fill(-12, 0, -12, 12, 30, 12, Blocks.STONE);
+		Bot b = r.bot("", 0.5, 31, 0.5, 0, ping, jitter);
+		if (hide >= 0) {
+			b.esp = new Bot.AntiEsp();
+			b.esp.hideTicks = hide;
+		}
+		Bot.Script w = wander(r, 40 + ping);
+		int[] dug = {0};
+		b.script = (bb, t) -> {
+			w.tick(bb, t);
+			if (crystals && t % 3 == 0) {
+				// every crystal comes with two more pings
+				var c = new net.minecraft.world.entity.boss.enderdragon.EndCrystal(r.level, r.o.getX() + 14.5, r.o.getY() + 1, r.o.getZ() + 14.5);
+				r.level.addFreshEntity(c);
+				if (t % 6 == 0) r.level.getEntitiesOfClass(net.minecraft.world.entity.boss.enderdragon.EndCrystal.class, c.getBoundingBox().inflate(1), e -> e != c).forEach(net.minecraft.world.entity.Entity::discard);
+			}
+			if (t < 30 || t % 13 != 0) return;
+			BlockPos p = bb.player.blockPosition();
+			for (BlockPos q : BlockPos.betweenClosed(p.offset(-1, -2, -1), p.offset(1, -1, 1))) {
+				if (q.getY() < r.o.getY() || r.level.getBlockState(q).isAir()) continue;
+				bb.change(q, Blocks.AIR.defaultBlockState());
+				dug[0]++;
+			}
+		};
+		r.check(() -> dug[0] < 60 ? "only " + dug[0] + " blocks dug" : b.sunk > -10 ? "only fell " + -b.sunk : null);
+	}
 
 	/** Walks around like a person: keys change every so often, turns, jumps, sprints, and stays near the middle. */
 	static Bot.Script wander(Run r, long seed) {

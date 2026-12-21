@@ -503,6 +503,14 @@ public final class SimPlayer extends Player {
 				&& (onClimbable() || wasInPowderSnow && net.minecraft.world.level.block.PowderSnowBlock.canEntityWalkOnPowderSnow(this));
 	}
 
+	/** How far the last tick's move wanted to go, before walls and edges cut it short. */
+	Vec3 wanted = Vec3.ZERO;
+
+	/** What standing on the block under this spot leaves of the sideways speed each tick. */
+	double groundFriction(Vec3 at) {
+		return level().getBlockState(BlockPos.containing(at.x, at.y - 0.500001, at.z)).getBlock().getFriction() * 0.91F;
+	}
+
 	@Override
 	public void move(net.minecraft.world.entity.MoverType type, Vec3 delta) {
 		if (hacks != null && hacks.move != null && type == net.minecraft.world.entity.MoverType.SELF) {
@@ -510,6 +518,7 @@ public final class SimPlayer extends Player {
 			delta = hacks.move.apply(this, delta);
 			if (same) setDeltaMovement(delta);
 		}
+		if (type == net.minecraft.world.entity.MoverType.SELF) wanted = stuckSpeedMultiplier.lengthSqr() > 1.0E-7 ? delta.multiply(stuckSpeedMultiplier) : delta;
 		super.move(type, delta);
 	}
 
@@ -717,7 +726,7 @@ public final class SimPlayer extends Player {
 	public static final class State {
 		double x, y, z, xo, yo, zo, xOld, yOld, zOld, fallDistance;
 		float yRot, xRot, yRotO, xRotO, speed, xxa, yya, zza, flyingSpeed, walkingSpeed;
-		Vec3 delta = Vec3.ZERO, stuck = Vec3.ZERO;
+		Vec3 delta = Vec3.ZERO, stuck = Vec3.ZERO, wanted = Vec3.ZERO;
 		boolean onGround, hc, vc, vcBelow, minorHc, wasTouchingWater, wasEyeInWater, firstTick, inPowderSnow, wasInPowderSnow, wasUnderwater,
 				noPhysics, jumping, crouching, usingItem, flying, mayfly, instabuild, invulnerable, onGroundNoBlocks;
 		//#if MC >= 26.1
@@ -858,6 +867,7 @@ public final class SimPlayer extends Player {
 		//#endif
 		s.inBlockState = dev.wardenworks.anticheat.platform.Priv.inBlockState(this);
 		s.stuck = stuckSpeedMultiplier;
+		s.wanted = wanted;
 		s.support = mainSupportingBlockPos;
 		s.fallDistance = fallDistance;
 		s.speed = getSpeed();
@@ -934,6 +944,7 @@ public final class SimPlayer extends Player {
 		//#endif
 		dev.wardenworks.anticheat.platform.Priv.setInBlockState(this, s.inBlockState);
 		stuckSpeedMultiplier = s.stuck;
+		wanted = s.wanted;
 		mainSupportingBlockPos = s.support;
 		//#if MC >= 1.21.5
 		fallDistance = s.fallDistance;

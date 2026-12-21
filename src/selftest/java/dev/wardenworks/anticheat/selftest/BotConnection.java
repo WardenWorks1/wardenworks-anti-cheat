@@ -67,7 +67,7 @@ final class BotConnection extends Connection {
 	//#endif
 		// what the network hook lets out, in the order it goes out
 		if (getPacketListener() instanceof net.minecraft.server.network.ServerGamePacketListenerImpl) {
-			for (Packet<?> p : net.toClient(packet)) bot.fromServer(p);
+			for (Packet<?> p : net.toClient(packet)) bot.passAntiEsp(p);
 		} else {
 			bot.fromServer(packet);
 		}
