@@ -1078,6 +1078,11 @@ public final class Movement {
 		boolean exact = bestOff <= MATCH;
 		// letting go of jump zeroes the timer, and a jump sets it to 10: either way we're in step again
 		if (jumpUnsure && exact && (!input.jump() || s.jumpDelay() == 10)) jumpUnsure = false;
+		// going into or out of water or lava (feet or eyes): where it was, where we think, or where it says differ
+		if (claimed != null) {
+			int fp = fluidAt(s, s.position());
+			if (fluidAt(s, before) != fp || fluidAt(s, claimed) != fp) fluidEdgeTick = ac.clientTicks;
+		}
 		double excess = exact ? 0 : excess(claimed, pred, before, bestOff, allow);
 		checkedTicks++;
 		if (exact) exactTicks++;
@@ -1184,6 +1189,35 @@ public final class Movement {
 	private static final double PUSH_SLACK = 0.03;
 	/** How much slower than we think the client may fall each tick, mid-air, without it counting. */
 	private static final double FALL_SHORT_SLACK = 0.01;
+	/**
+	 * How far up or down the client may be off each tick right as it goes into or out of water or lava. Swimming up,
+	 * jumping out and falling in flagged small Glide. Floating on top the whole time (Jesus) gets none.
+	 */
+	private static final double FLUID_EDGE_SLACK = 0.06;
+	/** Client tick it last went into or out of water or lava. */
+	private long fluidEdgeTick = -100;
+
+	/** Bit 1: its box touches water or lava there, bit 2: its eyes are in it. Worked out the way Entity does. */
+	private static int fluidAt(SimPlayer s, Vec3 at) {
+		var level = s.level();
+		AABB box = s.getBoundingBox().move(at.subtract(s.position())).deflate(0.001);
+		BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
+		int r = 0;
+		outer:
+		for (int x = Mth.floor(box.minX); x < Mth.ceil(box.maxX); x++)
+			for (int y = Mth.floor(box.minY); y < Mth.ceil(box.maxY); y++)
+				for (int z = Mth.floor(box.minZ); z < Mth.ceil(box.maxZ); z++) {
+					var f = level.getFluidState(m.set(x, y, z));
+					if (!f.isEmpty() && y + f.getHeight(level, m) >= box.minY) {
+						r = 1;
+						break outer;
+					}
+				}
+		double eye = at.y + s.getEyeHeight() - 0.11111111;
+		var f = level.getFluidState(m.set(Mth.floor(at.x), Mth.floor(eye), Mth.floor(at.z)));
+		if (!f.isEmpty() && m.getY() + f.getHeight(level, m) > eye) r |= 2;
+		return r;
+	}
 	/** How much less far than we think the client may walk each tick, on the ground with nothing pushing it. */
 	private static final double WALK_SHORT_SLACK = 0.04;
 
@@ -1196,6 +1230,11 @@ public final class Movement {
 		// glide cheat falls way slower than vanilla and misses by far more than this.
 		if (claimed != null && d.y > 0 && sim != null && !sim.onGround() && sim.getDeltaMovement().y < 0) {
 			d = new Vec3(d.x, Math.max(0, d.y - FALL_SHORT_SLACK), d.z);
+			off = d.length();
+		}
+		// right as it goes into or out of water: a little room up or down
+		if (claimed != null && sim != null && !sim.isFallFlying() && ac.clientTicks - fluidEdgeTick <= 2 && d.y != 0) {
+			d = new Vec3(d.x, Math.signum(d.y) * Math.max(0, Math.abs(d.y) - FLUID_EDGE_SLACK), d.z);
 			off = d.length();
 		}
 		// Walking a hair less far than we think, on the ground with nothing pushing: a little room each tick. Going
