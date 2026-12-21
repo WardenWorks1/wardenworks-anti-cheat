@@ -1223,6 +1223,8 @@ public final class Movement {
 	private static final double WALK_SHORT_SLACK = 0.04;
 	/** The same with no knockback for 2 seconds: going slower than that gets a cheat nothing. */
 	private static final double WALK_SHORT_SLACK_CALM = 0.1;
+	/** How much farther than we think the client may go sideways each tick in the air. */
+	private static final double AIR_FAST_SLACK = 0.01;
 	/** Client tick we last sent it knockback or an explosion push. */
 	private long pushSentTick = -1000;
 
@@ -1253,6 +1255,17 @@ public final class Movement {
 					d = new Vec3(d.x + ux * cut, d.y, d.z + uz * cut);
 					off = d.length();
 				}
+			}
+		}
+		// A hair farther than we think in the air: a little room each tick, so small misses don't flag Air Speed. Air
+		// speed cheats go way past it.
+		if (claimed != null && sim != null && !sim.onGround() && !sim.isFallFlying() && !sim.getAbilities().flying && !sim.isInWater() && !sim.isInLava()
+				&& horizontal(at.subtract(before)) > horizontal(pred.subtract(before))) {
+			double h = Math.sqrt(d.x * d.x + d.z * d.z);
+			if (h > 0) {
+				double k = Math.max(0, h - AIR_FAST_SLACK) / h;
+				d = new Vec3(d.x * k, d.y, d.z * k);
+				off = d.length();
 			}
 		}
 		if (allowSide <= 0) return off - allow;
