@@ -139,6 +139,7 @@ public final class Lag {
 		long ms = Math.max(0, (arrivedNanos - p[1]) / 1_000_000L);
 		lastRttMs = ms;
 		rttMs = rttMs < 0 ? ms : rttMs * 0.8 + ms * 0.2;
+		ac.timer.answered(p[1]);
 		ac.confirmedUpTo(confirmed);
 		return true;
 	}

@@ -9,12 +9,13 @@ import dev.wardenworks.anticheat.core.Check;
  * <p>
  * Lag can't be saved up much: a vanilla client that freezes drops the missed ticks. But when the network stalls,
  * the ticks pile up and arrive together, and that's fine: the client did tick in real time. We tell those apart by
- * pongs: a stalled network holds them back too, a client that just stops sending ticks keeps answering them.
+ * pongs: everything after a pong happened after we sent that ping, so the ticks behind it can't have been held for
+ * longer than that. A client that stops sending ticks but keeps answering pings has nothing to make up for.
  */
 public final class Timer {
 	/** How far ahead the client's clock may get before it fails. */
 	static final long DRIFT = 150_000_000L;
-	/** How much lag can be made up for when everything stalled (network), and when only ticks stopped. */
+	/** How much lag can be made up for at most, and always. */
 	static final long BANK_STALL = 3_000_000_000L;
 	static final long BANK_IDLE = 250_000_000L;
 	/**
@@ -38,13 +39,19 @@ public final class Timer {
 	/** Ticks since a gap of half a second or more (packets held back, then let go: blink or a lag spike). */
 	private int sinceGap = 1000;
 	/**
-	 * A pong has to come well inside a gap in the ticks to show the client kept answering while it held its ticks.
-	 * When the network stalls, the packets sent just before it still come in right after the last tick, and the ones
-	 * just before the stall ends come in with the pile: those say nothing.
+	 * When we sent the newest ping it answered, or 0. A pong in the middle of a gap used to count as proof that only the
+	 * ticks were held. But a bad connection loses packets one by one, and then a pong can come in all alone in the middle
+	 * of a lag spike: that flagged Blink on players who stood still.
 	 */
-	static final long GAP_EDGE = 150_000_000L;
-	/** The first pong that came in more than GAP_EDGE after the last tick end, or 0. */
-	private long midPong;
+	private long answered;
+	/**
+	 * Lag past what can be made up for: only ticks it did nothing in may use it. Standing around in a long lag spike gets
+	 * a cheat nothing. Never more than the time that really passed.
+	 */
+	private long spare, spareUntil;
+	/** The bank at the last gap: how far behind the clock may be. */
+	private long bank = BANK_STALL;
+	static final long SPARE_MAX = 30_000_000_000L, SPARE_FOR = 2_000_000_000L;
 
 	public Timer(AcPlayer ac) {
 		this.ac = ac;
@@ -65,26 +72,43 @@ public final class Timer {
 		}
 	}
 
-	public void pongArrived(long nanos) {
-		if (midPong == 0 && nanos > lastArrival + GAP_EDGE) midPong = nanos;
+	/** It answered the ping we sent at this time. */
+	public void answered(long sentNanos) {
+		answered = sentNanos;
 	}
 
-	public void tickEnd(long arrival) {
+	/** idle: it stayed where it was this tick and didn't dig, hit, use or click anything. */
+	public void tickEnd(long arrival, boolean idle) {
 		if (!started || rateStamp >= 0 || !ac.on(Check.TIMER)) {
 			started = true;
 			clock = arrival;
 			lastArrival = arrival;
-			midPong = 0;
+			spare = 0;
 			learn = LEARN;
 			return;
 		}
 		long gap = arrival - lastArrival;
 		sinceGap = gap > 500_000_000L ? 0 : sinceGap + 1;
-		boolean pongDuringGap = midPong != 0 && midPong < arrival - GAP_EDGE;
-		midPong = 0;
 		lastArrival = arrival;
 		clock += tickNanos;
-		if (gap > 100_000_000L) clock = Math.max(clock, arrival - (pongDuringGap ? BANK_IDLE : BANK_STALL));
+		if (gap > 100_000_000L) {
+			long behind = arrival - clock, held = answered == 0 ? behind : Math.min(behind, arrival - answered);
+			bank = Math.clamp(answered == 0 ? BANK_STALL : arrival - answered, BANK_IDLE, BANK_STALL);
+			if (behind > bank) {
+				clock = arrival - bank;
+				spare = Math.min(SPARE_MAX, spare + Math.max(0, held - bank));
+				spareUntil = arrival + SPARE_FOR;
+			}
+		}
+		if (spare > 0) {
+			if (arrival > spareUntil) {
+				spare = 0;
+			} else if (idle) {
+				long take = Math.min(Math.min(spare, tickNanos), Math.max(0, clock - (arrival - bank)));
+				clock -= take;
+				spare -= take;
+			}
+		}
 		long ahead = clock - arrival;
 		if (learn > 0) {
 			learn--;

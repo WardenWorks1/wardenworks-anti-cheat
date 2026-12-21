@@ -395,6 +395,28 @@ final class Scenarios {
 				w.tick(bb, t);
 			};
 		}));
+		l.add(new Scenario("net_lossy", 300, r -> {
+			// loses packets one by one: a pong comes in alone in the middle of a lag spike (flagged Blink on a live server)
+			Bot b = r.bot("", 0.5, 0, 0.5, 0, 150, 40);
+			Bot.Script w = wander(r, 13);
+			b.script = (bb, t) -> {
+				if (t == 80 || t == 180) {
+					bb.stallUntil = System.nanoTime() + 600_000_000L;
+					bb.lonePong = 1;
+				}
+				w.tick(bb, t);
+			};
+		}));
+		l.add(new Scenario("net_spike_still", 300, r -> {
+			// stands around through a 5 second lag spike, then walks on
+			Bot b = r.bot("", 0.5, 0, 0.5, 0, 150, 40);
+			Bot.Script w = wander(r, 14);
+			b.script = (bb, t) -> {
+				if (t == 80) bb.stallUntil = System.nanoTime() + 5_000_000_000L;
+				if (t < 60 || t > 200) w.tick(bb, t);
+				else bb.stop();
+			};
+		}));
 		l.add(new Scenario("mine", 240, r -> {
 			r.fill(-1, 0, 2, 1, 2, 4, Blocks.STONE);
 			Bot b = r.bot("", 0.5, 0, 0.5, 0, 60, 15);
@@ -1389,6 +1411,16 @@ final class Scenarios {
 			};
 			// 3 s can't be told from lag; past that the held moves get undone (it gets put back)
 			r.check(() -> b.teleports == 0 ? "the server took all of its held moves" : null);
+		}));
+		l.add(new Scenario("x_blink_pong", 220, r -> {
+			// holds its moves for 2.5 s but keeps answering pings, so that was no lag
+			Bot b = r.bot("", 0.5, 0, -15.5, 0, 30, 0);
+			b.expect = "Timer";
+			b.pongsPass = true;
+			b.script = (bb, t) -> {
+				bb.press(true, false, false, false, false, false, true);
+				if (t == 40) bb.stallUntil = System.nanoTime() + 2_500_000_000L;
+			};
 		}));
 		l.add(new Scenario("x_airjump", 200, r -> {
 			// jumps again in mid-air every time it starts falling

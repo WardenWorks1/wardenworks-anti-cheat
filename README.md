@@ -28,7 +28,7 @@ Some cheats only change what the player sees, or do things a normal player could
 
 A kill aura that stands still, aims right at its target and sends everything in the right order looks like a good player. It gets caught when it slips up (reach, aim, walls, hitting before it moved). Auto totem only gets caught if the player does something else in the same tick. Fast use looks the same as clicking fast.
 
-Blink that lasts less than about 3 seconds looks the same as a lag spike, so only longer ones get caught. The moves still get checked either way, so they can't end up anywhere they couldn't walk. Ping spoof gets caught once a player stops answering pings for 30 seconds.
+Blink that lasts less than about 3 seconds looks the same as a lag spike, so only longer ones get caught. The moves still get checked either way, so they can't end up anywhere they couldn't walk. Standing still through a longer lag spike is fine too. Ping spoof gets caught once a player stops answering pings for 30 seconds.
 
 Mods that swap totems or armor with no inventory open will get flagged. Put `"Inventory"` in `silentChecks` if your players use those.
 

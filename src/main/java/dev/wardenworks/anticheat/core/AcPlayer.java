@@ -413,7 +413,10 @@ public final class AcPlayer {
 		if (group.swingOwed && !mightBeSpectator()) combat.noSwing();
 		if (group.moves == 0) movement.tickWithoutMove();
 		invMove.tickEnd();
-		timer.tickEnd(arrivedNanos);
+		Vec3 at = movement.lastSpot();
+		boolean still = at != null && tickSpot != null && at.distanceToSqr(tickSpot) < 1.0E-8 && !movement.riding();
+		tickSpot = at;
+		timer.tickEnd(arrivedNanos, still && group.acted == null && group.used == null && group.attackTarget == -1 && !group.clicked && !blocks.digging());
 		blocks.tickEnd();
 		combat.tickEnd();
 		pvp.tickEnd();
@@ -427,6 +430,8 @@ public final class AcPlayer {
 	}
 
 	private boolean notedUsing;
+	/** Where the client had itself at the end of its last tick. */
+	private @Nullable Vec3 tickSpot;
 	private int skippedTeleport = Integer.MIN_VALUE;
 
 	/** True if the client might be in spectator mode right now. */
@@ -642,7 +647,6 @@ public final class AcPlayer {
 
 	public void pong(ServerboundPongPacket p) {
 		long t = net.pollPong();
-		timer.pongArrived(t);
 		lag.pong(p.getId(), t);
 	}
 

@@ -295,6 +295,11 @@ public final class Blocks {
 		return locked() && refuse(pos, p.getSequence(), hit.getDirection());
 	}
 
+	/** Is it in the middle of breaking a block? */
+	public boolean digging() {
+		return startPos != null || digPos != null;
+	}
+
 	private boolean locked() {
 		return lock.on(ac.clientTicks);
 	}

@@ -191,6 +191,10 @@ final class Bot {
 	private long inLast, outLast;
 	/** Nothing from the bot reaches the server before this (a network stall). */
 	volatile long stallUntil;
+	/** A connection that loses packets one by one: in the next stall a pong comes in all alone, then nothing for 1.2 s. */
+	volatile int lonePong;
+	/** Cheat: pongs still go out while it holds the rest. */
+	volatile boolean pongsPass;
 
 	// ------------------------------------------------------------ client state
 	boolean gotPosition, loaded, dead, kicked, left;
@@ -421,10 +425,31 @@ final class Bot {
 
 	/** Bot network thread: hands over what has arrived. */
 	void deliver(long now) {
-		if (now < stallUntil) return;
+		if (now < stallUntil) {
+			if (!pongsPass) return;
+			for (var it = out.iterator(); it.hasNext();) {
+				Timed t = it.next();
+				if (t.at > now) break;
+				if (!(t.packet instanceof net.minecraft.network.protocol.common.ServerboundPongPacket)) continue;
+				it.remove();
+				conn.arrive(t.packet);
+			}
+			return;
+		}
 		Timed t;
 		while ((t = out.peek()) != null && t.at <= now) {
+			if (lonePong == 1 && t.packet instanceof net.minecraft.network.protocol.common.ServerboundPongPacket) {
+				lonePong = 2;
+				stallUntil = now + 400_000_000L;
+				return;
+			}
 			out.poll();
+			if (lonePong == 2) {
+				lonePong = 0;
+				stallUntil = now + 1_200_000_000L;
+				conn.arrive(t.packet);
+				return;
+			}
 			try {
 				conn.arrive(t.packet);
 			} catch (Throwable e) {
