@@ -161,6 +161,10 @@ public final class Blocks {
 				long ticks = ac.clientTicks - digStart + 1;
 				BlockPos was = digPos;
 				digPos = null;
+				// Haste the server took away (ran out, walked off from the beacon) that the client may still have had
+				// while it dug: it digs that fast until it hears about it
+				int cur = hasteNow(), left = hasteLeft(digStart);
+				if (left > cur) digRate *= (float) ((1 + 0.2 * left) / (1 + 0.2 * cur));
 				// the client adds its break speed once per tick and finishes at 100%; one tick of slack for lag in effects
 				if ((ticks + 1) * (double) digRate < 1 - 1e-4) {
 					int need = (int) Math.ceil(1 / Math.max(digRate, 1e-6));
@@ -168,11 +172,11 @@ public final class Blocks {
 					String detail = "broke a block in " + ticks + " ticks, needs " + need;
 					// as fast as Haste it doesn't have: a cheat that gives itself Haste on its own screen (the server never
 					// sees that, only the digging). Haste from a beacon or a conduit is on the server, so it's in the speed.
-					int h = type.equals("Fast Break") ? hasteFits(ticks, digRate) : 0;
+					int has = Math.max(cur, left);
+					int h = type.equals("Fast Break") ? hasteFits(ticks, digRate, has) : 0;
 					if (h > 0) {
-						int cur = hasteNow();
 						type = "Haste";
-						detail += " (as fast as Haste " + ROMAN[h] + ", it " + (cur > 0 ? "only has Haste " + ROMAN[Math.min(cur, 5)] : "has no Haste") + ")";
+						detail += " (as fast as Haste " + ROMAN[h] + ", it " + (has > 0 ? "only has Haste " + ROMAN[Math.min(has, 5)] : "has no Haste") + ")";
 					}
 					if (ac.flag(Check.BREAK, type, 1, detail)) return refuse(was, p.getSequence(), null);
 				}
@@ -404,6 +408,35 @@ public final class Blocks {
 
 	private static final String[] ROMAN = {"", "I", "II", "III", "IV", "V"};
 
+	/** Haste and Conduit Power levels we last told the client (0 for none). */
+	private int sentHaste, sentConduit;
+	/** The level the client had before the server last took Haste away or lowered it, and when the client got that. */
+	private int hasteDropFrom;
+	private int hasteDropStamp = -1;
+	private long hasteGotTick = -1;
+
+	/** An effect packet for this player; level 0 when it's removed. */
+	public void effectSent(net.minecraft.core.Holder<net.minecraft.world.effect.MobEffect> e, int level) {
+		boolean haste = e.equals(dev.wardenworks.anticheat.platform.Fx.HASTE), conduit = e.equals(net.minecraft.world.effect.MobEffects.CONDUIT_POWER);
+		if (!haste && !conduit) return;
+		int before = Math.max(sentHaste, sentConduit);
+		if (haste) sentHaste = level;
+		else sentConduit = level;
+		if (Math.max(sentHaste, sentConduit) >= before) return;
+		// dropped again before the client got the last drop: it may still have the higher one
+		hasteDropFrom = hasteDropStamp >= 0 && hasteGotTick < 0 ? Math.max(hasteDropFrom, before) : before;
+		hasteDropStamp = ac.lag.stamp();
+		hasteGotTick = -1;
+	}
+
+	/** The Haste level the client may still have had at some point since that tick, from before the server dropped it. */
+	private int hasteLeft(long since) {
+		if (hasteDropStamp < 0) return 0;
+		if (hasteGotTick < 0 && ac.lag.has(hasteDropStamp)) hasteGotTick = ac.clientTicks;
+		// it digs with the old level until the tick after it got the drop
+		return hasteGotTick < 0 || hasteGotTick + 1 >= since ? hasteDropFrom : 0;
+	}
+
 	/** The Haste level the server gave the player (beacon, conduit, commands), 0 for none. */
 	private int hasteNow() {
 		ServerPlayer pl = ac.player();
@@ -414,8 +447,7 @@ public final class Blocks {
 	 * The lowest Haste level (up to V) that would let the client break it in that many ticks, or 0 if Haste can't
 	 * explain it. Haste multiplies the break speed by 1 + 0.2 per level (Player.getDestroySpeed).
 	 */
-	private int hasteFits(long ticks, float rate) {
-		int cur = hasteNow();
+	private int hasteFits(long ticks, float rate, int cur) {
 		double base = 1 + 0.2 * cur;
 		for (int h = cur + 1; h <= 5; h++) {
 			if ((ticks + 1) * rate * (1 + 0.2 * h) / base >= 1 - 1e-4) return h;
@@ -664,6 +696,7 @@ public final class Blocks {
 			breakNow(pending);
 			pending = null;
 		}
+		if (hasteDropStamp >= 0 && hasteGotTick < 0 && ac.lag.has(hasteDropStamp)) hasteGotTick = ac.clientTicks;
 		if (digPos != null) {
 			if (ac.clientTicks - digStart > 20 * 60) digPos = null;
 			else digRate = Math.max(digRate, rate(digPos));

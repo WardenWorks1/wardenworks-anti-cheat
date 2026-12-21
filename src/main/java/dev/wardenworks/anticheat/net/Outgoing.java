@@ -138,10 +138,16 @@ public final class Outgoing {
 				else ac.entities.attributes(u);
 			}
 			case ClientboundUpdateMobEffectPacket e -> {
-				if (e.getEntityId() == self) ac.movement.effectSent(e);
+				if (e.getEntityId() == self) {
+					ac.movement.effectSent(e);
+					ac.blocks.effectSent(e.getEffect(), e.getEffectAmplifier() + 1);
+				}
 			}
 			case ClientboundRemoveMobEffectPacket e -> {
-				if (e.entityId() == self) ac.movement.effectRemoved(e);
+				if (e.entityId() == self) {
+					ac.movement.effectRemoved(e);
+					ac.blocks.effectSent(e.effect(), 0);
+				}
 			}
 			case ClientboundSetHealthPacket h -> ac.movement.healthSent(h.getFood());
 			case net.minecraft.network.protocol.game.ClientboundOpenScreenPacket o -> ac.menuOpened(o.getContainerId());
