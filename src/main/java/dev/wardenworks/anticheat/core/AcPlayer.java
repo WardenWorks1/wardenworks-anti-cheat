@@ -387,6 +387,7 @@ public final class AcPlayer {
 	/** End of every server tick. */
 	void endServerTick() {
 		if (fake) return;
+		world.endServerTick();
 		lag.endServerTick();
 		long waiting = lag.oldestWaitingMs();
 		// A client that keeps playing but won't answer pings is holding them back on purpose.

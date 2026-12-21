@@ -271,6 +271,17 @@ final class Scenarios {
 				w.tick(bb, t);
 			};
 		}));
+		// the ground goes away under a player over and over (a pickaxe plugin that takes several blocks, a friend
+		// digging): the client keeps the old blocks until it hears about it, with and without Anti-ESP holding that back
+		l.add(new Scenario("dug_out", 260, r -> dugOut(r, 160, 40, -1, false)));
+		l.add(new Scenario("dug_out_esp", 260, r -> dugOut(r, 120, 30, 0, false)));
+		l.add(new Scenario("dug_out_esp_hide", 260, r -> dugOut(r, 100, 25, 1, false)));
+		l.add(new Scenario("dug_out_esp_crystals", 260, r -> dugOut(r, 150, 40, 2, true)));
+		// crystals going off next to a player between pillars, one or two at a time: the push throws them into blocks
+		// that are gone on the server but not on their client yet
+		l.add(new Scenario("crater", 300, r -> crater(r, 150, 40, -1, 3)));
+		l.add(new Scenario("crater_far", 300, r -> crater(r, 260, 60, -1, 4)));
+		l.add(new Scenario("crater_esp", 300, r -> crater(r, 120, 30, 1, 5)));
 		l.add(new Scenario("teleports", 300, r -> {
 			Bot b = r.bot("", 0.5, 0, 0.5, 0, 100, 30);
 			Bot.Script w = wander(r, 9);
@@ -305,6 +316,31 @@ final class Scenarios {
 				if (t % 60 == 10 && !bb.using) bb.useItem(true);
 				if (t == 250 && bb.using) bb.release();
 			};
+		}));
+		l.add(new Scenario("use_refused", 260, r -> {
+			// eats and blocks where a plugin doesn't allow it (a protected spawn): the client starts anyway, slows down and
+			// only stops when it hears about it
+			Bot b = r.bot("", 0.5, 0, 0.5, 0, 140, 30);
+			b.player.getFoodData().setFoodLevel(10);
+			b.player.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.BREAD, 16));
+			java.util.UUID id = b.uuid;
+			org.bukkit.Bukkit.getPluginManager().registerEvent(org.bukkit.event.player.PlayerInteractEvent.class, new org.bukkit.event.Listener() {
+			}, org.bukkit.event.EventPriority.LOW, (x, e) -> {
+				if (e instanceof org.bukkit.event.player.PlayerInteractEvent i && i.getPlayer().getUniqueId().equals(id)) i.setCancelled(true);
+			}, org.bukkit.Bukkit.getPluginManager().getPlugins()[0]);
+			Bot.Script w = wander(r, 71);
+			int[] slowed = {0};
+			b.script = (bb, t) -> {
+				w.tick(bb, t);
+				if (t == 130) b.player.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.SHIELD));
+				if (bb.using) slowed[0]++;
+				if (t > 20 && t % 60 < 45) {
+					if (!bb.using && t % 4 == 0) bb.useItem(true);
+				} else if (bb.using) {
+					bb.release();
+				}
+			};
+			r.check(() -> slowed[0] < 40 ? "used for only " + slowed[0] + " ticks" : null);
 		}));
 		l.add(new Scenario("shield", 240, r -> {
 			Bot b = r.bot("", 0.5, 0, 0.5, 0, 60, 15);
@@ -502,6 +538,21 @@ final class Scenarios {
 				bb.press(true, false, false, false, t % 37 == 0, false, true);
 				bb.yaw = t % 140 < 70 ? 0 : 180;
 			};
+		}));
+		l.add(new Scenario("shallow_shove", 400, r -> {
+			// three players shoving each other around in a tiny shallow pool: running into its wall lifts you 0.3, and a
+			// shove decides if you ran into it
+			r.fill(-1, -1, -1, 3, 1, 3, Blocks.STONE);
+			r.fill(0, 0, 0, 2, 1, 2, Blocks.AIR);
+			r.fill(0, -1, 0, 2, -1, 2, Blocks.STONE_SLAB.defaultBlockState().setValue(net.minecraft.world.level.block.SlabBlock.WATERLOGGED, true));
+			Bot[] all = {r.bot("a", 0.5, -0.5, 0.5, 0, 50, 10), r.bot("b", 2.5, -0.5, 0.5, 90, 90, 20), r.bot("c", 1.5, -0.5, 2.5, 180, 140, 30)};
+			for (int i = 0; i < 3; i++) {
+				Bot.Script w = wander(r, 60 + i);
+				all[i].script = (bb, t) -> {
+					w.tick(bb, t);
+					for (Bot o : all) if (o != bb) shovedBy(bb, o);
+				};
+			}
 		}));
 		l.add(new Scenario("wall_sprint", 200, r -> {
 			// sprinting into a wall stops the sprint
@@ -756,6 +807,26 @@ final class Scenarios {
 			b.script = (bb, t) -> {
 				bb.press(true, false, false, false, false, false, false);
 				bb.yaw = t % 120 < 60 ? 0 : 180;
+			};
+			double top = r.o.getY() + 4;
+			b.cheats.afterTick = bb -> {
+				SimPlayer s = bb.body.p;
+				if (s.isInWater() && s.getY() < top) {
+					s.setPos(s.getX(), top, s.getZ());
+					s.setDeltaMovement(s.getDeltaMovement().multiply(1, 0, 1));
+				}
+			};
+			r.check(far(b, 8));
+		}));
+		l.add(new Scenario("x_jesus_wall", 200, r -> {
+			// walks on the water right along a wall, brushing it
+			pool(r, Blocks.WATER.defaultBlockState());
+			r.fill(6, 4, -6, 6, 6, 6, Blocks.STONE);
+			Bot b = r.bot("", 5.7, 4, -5.5, 0, 60, 15);
+			b.expect = "Fly|Movement";
+			b.script = (bb, t) -> {
+				bb.press(true, false, false, false, false, false, false);
+				bb.yaw = t % 120 < 60 ? -10 : 190;
 			};
 			double top = r.o.getY() + 4;
 			b.cheats.afterTick = bb -> {
@@ -1949,6 +2020,71 @@ final class Scenarios {
 	}
 
 	// ------------------------------------------------------------ building blocks for scenarios
+
+	/** Entity.push from another player where this client sees it: once from its tick, once from ours. */
+	private static void shovedBy(Bot b, Bot other) {
+		Vec3 at = b.seenAt(other.player);
+		SimPlayer s = b.body.p;
+		if (at == null || !other.player.getBoundingBox().move(at.subtract(other.player.position())).intersects(s.getBoundingBox())) return;
+		double x = s.getX() - at.x, z = s.getZ() - at.z, f = Math.max(Math.abs(x), Math.abs(z));
+		if (f < 0.01) return;
+		f = Math.sqrt(f);
+		double k = 2 * 0.05 * Math.min(1, 1 / f) / f;
+		s.setDeltaMovement(s.getDeltaMovement().add(x * k, 0, z * k));
+	}
+
+	/** Crystals going off next to a player who walks between dirt pillars, up to 3 at once. hide: see dugOut. */
+	private static void crater(Run r, int ping, int jitter, int hide, long seed) {
+		Random rnd = new Random(seed);
+		for (int x = -12; x <= 12; x++)
+			for (int z = -12; z <= 12; z++)
+				if (rnd.nextFloat() < 0.3 && Math.abs(x) + Math.abs(z) > 1) r.fill(x, 0, z, x, rnd.nextInt(3), z, Blocks.DIRT);
+		Bot b = r.bot("", 0.5, 0, 0.5, 0, ping, jitter);
+		b.player.addEffect(new MobEffectInstance(dev.wardenworks.anticheat.platform.Fx.RESISTANCE, 20 * 60, 4));
+		if (hide >= 0) {
+			b.esp = new Bot.AntiEsp();
+			b.esp.hideTicks = hide;
+		}
+		Bot.Script w = wander(r, seed);
+		b.script = (bb, t) -> {
+			w.tick(bb, t);
+			if (t < 30 || t % 11 != 0 || t > 270) return;
+			for (int n = rnd.nextInt(3); n >= 0; n--) {
+				Vec3 at = bb.player.position().add(rnd.nextDouble() * 6 - 3, 0.5 + rnd.nextDouble(), rnd.nextDouble() * 6 - 3);
+				BlockPos p = BlockPos.containing(at);
+				bb.changes(p.offset(-8, -8, -8), p.offset(8, 8, 8), () -> r.level.explode(null, at.x, at.y, at.z, 6.0F, net.minecraft.world.level.Level.ExplosionInteraction.BLOCK));
+			}
+		};
+	}
+
+	/** Walks around on a stone tower that gets dug out from under it. hide: ticks Anti-ESP hides new holes, -1 for no Anti-ESP. */
+	private static void dugOut(Run r, int ping, int jitter, int hide, boolean crystals) {
+		r.fill(-12, 0, -12, 12, 30, 12, Blocks.STONE);
+		Bot b = r.bot("", 0.5, 31, 0.5, 0, ping, jitter);
+		if (hide >= 0) {
+			b.esp = new Bot.AntiEsp();
+			b.esp.hideTicks = hide;
+		}
+		Bot.Script w = wander(r, 40 + ping);
+		int[] dug = {0};
+		b.script = (bb, t) -> {
+			w.tick(bb, t);
+			if (crystals && t % 3 == 0) {
+				// every crystal comes with two more pings
+				var c = new net.minecraft.world.entity.boss.enderdragon.EndCrystal(r.level, r.o.getX() + 14.5, r.o.getY() + 1, r.o.getZ() + 14.5);
+				r.level.addFreshEntity(c);
+				if (t % 6 == 0) r.level.getEntitiesOfClass(net.minecraft.world.entity.boss.enderdragon.EndCrystal.class, c.getBoundingBox().inflate(1), e -> e != c).forEach(net.minecraft.world.entity.Entity::discard);
+			}
+			if (t < 30 || t % 13 != 0) return;
+			BlockPos p = bb.player.blockPosition();
+			for (BlockPos q : BlockPos.betweenClosed(p.offset(-1, -2, -1), p.offset(1, -1, 1))) {
+				if (q.getY() < r.o.getY() || r.level.getBlockState(q).isAir()) continue;
+				bb.change(q, Blocks.AIR.defaultBlockState());
+				dug[0]++;
+			}
+		};
+		r.check(() -> dug[0] < 60 ? "only " + dug[0] + " blocks dug" : b.sunk > -10 ? "only fell " + -b.sunk : null);
+	}
 
 	/** Walks around like a person: keys change every so often, turns, jumps, sprints, and stays near the middle. */
 	static Bot.Script wander(Run r, long seed) {

@@ -31,7 +31,9 @@ public final class ClientWorld {
 	private final Long2IntOpenHashMap predicted = new Long2IntOpenHashMap();
 	/** Block position -> server tick it changed, before its update was sent. */
 	private final it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap unsent = new it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap();
-	private int ackSequence = -1, ackStamp = -1;
+	private int ackSequence = -1;
+	/** "Changes confirmed" packets on their way: their sequence numbers by key, with the stamp they went out at. */
+	private final StampMap acks = new StampMap();
 	/** Chunks sent (with stamp) and forgotten. */
 	private final StampMap chunkSent = new StampMap();
 	private final LongOpenHashSet chunks = new LongOpenHashSet();
@@ -50,6 +52,9 @@ public final class ClientWorld {
 		predicted.clear();
 		putBacks.clear();
 		unsent.clear();
+		acks.clear();
+		espGone.clear();
+		espNear.clear();
 		maybeKept.addAll(chunks);
 		maybeKept.addAll(chunkSent.map.keySet());
 		maybeKept.addAll(forgetSent.map.keySet());
@@ -63,16 +68,41 @@ public final class ClientWorld {
 		if (!unsent.isEmpty()) unsent.remove(k);
 		// grass turning to dirt and the like: the client stands and walks on it the same either way
 		if (state == ac.player().level().getBlockState(pos) && dev.wardenworks.anticheat.core.AntiCheat.harmlessChange(ac.player().level(), k)) return;
-		pending.put(k, stamp());
+		sent(pending, k);
 	}
 
 	/**
-	 * Stamp for a block, chunk or "changes confirmed" packet we just saw go out. Anti-ESP's Paper plugin takes those
-	 * after us and holds them until its next tick, so the client gets them after our next ping. Without the late
-	 * stamp, a broken block counted as gone on the client while it still had it, and clicking it flagged Air Place.
+	 * A block, chunk or "changes confirmed" packet we just saw go out. Anti-ESP's Paper plugin takes those after us and
+	 * holds them until its next tick, so they really go out after an unknown number of our pings (every crystal, totem
+	 * and push sends some). Those count once the client answers the ping at the end of the next tick, when they surely
+	 * went out; until then they wait with no stamp. With a stamp from now, a broken block counted as gone on the client
+	 * while it still had it: No Fall and Air Speed when someone digs under you, Air Place when you click it.
 	 */
-	private int stamp() {
-		return antiEspHolds() ? ac.lag.stampLate() : ac.lag.stamp();
+	private void sent(StampMap m, long k) {
+		if (espTest != null ? espTest.apply(ac.uuid()) != null : antiEspHolds()) m.hold(k);
+		else m.put(k, ac.lag.stamp());
+	}
+
+	/** Which end-of-tick ping the closed ones wait for. */
+	private int waitPing;
+
+	/** End of a server tick, before its ping goes out. */
+	public void endServerTick() {
+		if (pending.close() | chunkSent.close() | forgetSent.close() | acks.close() | espTick()) waitPing = ac.lag.wantTickPing();
+	}
+
+	/** The ping at the end of a server tick went out: its number, and which end of a tick it was for. */
+	public void tickPing(int index, int which) {
+		if (which < waitPing) return;
+		pending.stampClosed(index);
+		chunkSent.stampClosed(index);
+		forgetSent.stampClosed(index);
+		acks.stampClosed(index);
+		for (var it = espGone.descendingIterator(); it.hasNext();) {
+			Shown s = it.next();
+			if (s.stamp >= 0) break;
+			s.stamp = index;
+		}
 	}
 
 	private static boolean antiEspHolds;
@@ -99,7 +129,7 @@ public final class ClientWorld {
 
 	public void chunk(int x, int z) {
 		long k = ChunkPos.asLong(x, z);
-		chunkSent.put(k, stamp());
+		sent(chunkSent, k);
 		chunks.remove(k);
 		forgetSent.remove(k);
 		maybeKept.remove(k);
@@ -109,7 +139,7 @@ public final class ClientWorld {
 		long k = ChunkPos.asLong(x, z);
 		chunkSent.remove(k);
 		chunks.remove(k);
-		forgetSent.put(k, stamp());
+		sent(forgetSent, k);
 	}
 
 	/**
@@ -137,12 +167,8 @@ public final class ClientWorld {
 	public void ack(int sequence) {
 		// an answer to the old world's numbers, sent after the client started counting again
 		if (sequence > lastSeq && lastSeq >= 0) return;
-		ackSequence = Math.max(ackSequence, sequence);
-		ackStamp = stamp();
-		for (PutBack b : putBacks) if (b.stamp < 0 && b.sequence <= sequence) {
-			b.stamp = ackStamp;
-			b.nanos = System.nanoTime();
-		}
+		sent(acks, sequence);
+		for (PutBack b : putBacks) if (b.nanos == 0 && b.sequence <= sequence) b.nanos = System.nanoTime();
 	}
 
 	/**
@@ -154,8 +180,8 @@ public final class ClientWorld {
 	private static final class PutBack {
 		final BlockPos pos;
 		final Vec3 at;
-		int sequence, stamp = -1;
-		/** When the answer went out, and the client tick it surely got there. */
+		int sequence;
+		/** When the answer went out (0: not yet), and the client tick it surely got there. */
 		long nanos, gotTick = -1;
 
 		PutBack(BlockPos pos, int sequence, Vec3 at) {
@@ -170,7 +196,7 @@ public final class ClientWorld {
 	/** The client may have changed this block itself just now, standing here. */
 	public void changedFrom(BlockPos pos, int sequence, Vec3 at) {
 		// a newer change on the same spot keeps where it first stood, and waits for the newer answer
-		for (PutBack b : putBacks) if (b.stamp < 0 && b.pos.equals(pos)) b.sequence = sequence;
+		for (PutBack b : putBacks) if (b.nanos == 0 && b.pos.equals(pos)) b.sequence = sequence;
 		if (putBacks.size() >= 16) putBacks.remove(0);
 		putBacks.add(new PutBack(pos.immutable(), sequence, at));
 	}
@@ -182,7 +208,7 @@ public final class ClientWorld {
 		var level = ac.player().level();
 		for (int i = putBacks.size() - 1; i >= 0; i--) {
 			PutBack b = putBacks.get(i);
-			if (b.stamp < 0) continue;
+			if (b.nanos == 0) continue;
 			// the client's next move after it got the answer already comes from there
 			if (b.gotTick >= 0 && ac.clientTicks - b.gotTick > 1 || now - b.nanos > AntiCheat.config.maxPing * 1_000_000L) {
 				putBacks.remove(i);
@@ -206,7 +232,7 @@ public final class ClientWorld {
 	public void sequence(int sequence) {
 		if (sequence < lastSeq) {
 			ackSequence = -1;
-			ackStamp = -1;
+			acks.clear();
 			putBacks.clear();
 		}
 		lastSeq = sequence;
@@ -227,13 +253,15 @@ public final class ClientWorld {
 			long now = dev.wardenworks.anticheat.core.AntiCheat.serverTicks;
 			unsent.values().removeIf(t -> now - t > 20);
 		}
-		if (!predicted.isEmpty() && ackStamp >= 0 && ac.lag.has(ackStamp)) {
+		if (!acks.isEmpty()) {
+			acks.confirmed(ac.lag, seq -> ackSequence = Math.max(ackSequence, (int) seq));
 			int seq = ackSequence;
-			predicted.values().removeIf(s -> s <= seq);
+			if (seq >= 0 && !predicted.isEmpty()) predicted.values().removeIf(s -> s <= seq);
+			for (PutBack b : putBacks) if (b.gotTick < 0 && b.nanos != 0 && b.sequence <= seq) b.gotTick = ac.clientTicks;
 		}
-		for (PutBack b : putBacks) if (b.gotTick < 0 && b.stamp >= 0 && ac.lag.has(b.stamp)) b.gotTick = ac.clientTicks;
 		forgetSent.confirmed(ac.lag, maybeKept::remove);
 		chunkSent.confirmed(ac.lag, chunks::add);
+		while (!espGone.isEmpty() && espGone.peek().stamp >= 0 && ac.lag.has(espGone.peek().stamp)) espGone.poll();
 	}
 
 	/** Might the client see something else here than the server has? */
@@ -357,8 +385,10 @@ public final class ClientWorld {
 				Object v = espExisting.invoke(null, p.getUUID());
 				if (v == null) return false;
 				Object view = espCaves.get(v);
-				return espBit(espCovered.get(view), key, s, i) || espBit(espPending.get(view), key, s, i);
+				if (espBit(espCovered.get(view), key, s, i) || espBit(espPending.get(view), key, s, i)) return true;
 			}
+			// shown for real a moment ago: the client still has the stone until that gets there
+			return p.connection != null && dev.wardenworks.anticheat.core.AntiCheat.of(p.connection).world.espGoneAt(key, pos.getY() >> 4, i);
 		} catch (Throwable t) {
 			espBroken = true;
 			return false;
@@ -412,9 +442,11 @@ public final class ClientWorld {
 		return (y & 15) << 8 | (z & 15) << 4 | (x & 15);
 	}
 
-	/** This player's fake fill around them (covered or queued), per chunk, per section; taken once a server tick. */
-	private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<long[][]> espNear = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
-	private long espNearTick = Long.MIN_VALUE;
+	/** Self test only: stands in for Anti-ESP, player id to its {covered, pending} maps. */
+	public static java.util.function.@Nullable Function<java.util.UUID, Object[]> espTest;
+
+	/** This player's fake fill around them (covered or queued), per chunk, per section; taken at the end of each server tick. */
+	private it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<long[][]> espNear = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
 	private int espMinSection;
 
 	/**
@@ -423,15 +455,6 @@ public final class ClientWorld {
 	 * or a crystal blowing the ground open over one, flagged No Fall and Air Stop. Such blocks count as unsure.
 	 */
 	public boolean antiEspFakeIn(AABB box) {
-		if (espBroken || !antiEspHolds() || !espInit()) return false;
-		long now = dev.wardenworks.anticheat.core.AntiCheat.serverTicks;
-		if (espNearTick != now) {
-			espNearTick = now;
-			espPrev.clear();
-			espPrev.putAll(espNear);
-			espSnapshot();
-			espDiff(now);
-		}
 		if (espNear.isEmpty() && espGone.isEmpty()) return false;
 		int x0 = (int) Math.floor(box.minX), y0 = (int) Math.floor(box.minY), z0 = (int) Math.floor(box.minZ);
 		int x1 = (int) Math.floor(box.maxX), y1 = (int) Math.floor(box.maxY), z1 = (int) Math.floor(box.maxZ);
@@ -439,13 +462,19 @@ public final class ClientWorld {
 		for (int x = x0; x <= x1; x++)
 			for (int z = z0; z <= z1; z++) {
 				long key = espChunk(x >> 4, z >> 4);
-				long[][] c = espNear.get(key), g = espGoneUntil.get(key) >= now ? espGone.get(key) : null;
-				if (c == null && g == null) continue;
+				long[][] c = espNear.get(key);
 				for (int y = y0; y <= y1; y++) {
 					int s = (y >> 4) - espMinSection, i = espIndex(x, y, z);
-					if (espHas(c, s, i) || espHas(g, s, i)) return true;
+					if (espHas(c, s, i)) return true;
+					for (Shown g : espGone) if (espHas(g.bits.get(key), s, i)) return true;
 				}
 			}
+		return false;
+	}
+
+	/** Did Anti-ESP show the real block here so lately that the client may not have it yet? */
+	private boolean espGoneAt(long key, int sectionY, int i) {
+		for (Shown g : espGone) if (espHas(g.bits.get(key), sectionY - espMinSection, i)) return true;
 		return false;
 	}
 
@@ -453,76 +482,77 @@ public final class ClientWorld {
 		return c != null && s >= 0 && s < c.length && c[s] != null && (c[s][i >>> 6] & 1L << i) != 0;
 	}
 
-	/** Last tick's fake fill, to see what Anti-ESP showed for real since. */
-	private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<long[][]> espPrev = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
-	/**
-	 * Fake blocks Anti-ESP showed for real lately, per chunk and section. The client keeps the stone until the real
-	 * block gets there (its ping, plus a tick Anti-ESP holds packets), and stands on it and bumps into it till then:
-	 * landing in a cave as it opened up flagged Glide, No Fall and Movement. Kept until espGoneUntil (server ticks).
-	 */
-	private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<long[][]> espGone = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
-	private final it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap espGoneUntil = new it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap();
+	/** Fake blocks Anti-ESP showed for real during one server tick, and the number of the ping after that (-1: not out yet). */
+	private static final class Shown {
+		final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<long[][]> bits;
+		int stamp = -1;
 
-	private void espDiff(long now) {
-		if (!espGoneUntil.isEmpty()) {
-			var it = espGoneUntil.long2LongEntrySet().iterator();
-			while (it.hasNext()) {
-				var e = it.next();
-				if (e.getLongValue() < now) {
-					espGone.remove(e.getLongKey());
-					it.remove();
-				}
-			}
+		Shown(it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<long[][]> bits) {
+			this.bits = bits;
 		}
-		if (espPrev.isEmpty()) return;
+	}
+
+	/**
+	 * Fake blocks Anti-ESP showed for real that the client may not have yet, oldest first. It keeps the stone until the
+	 * real block gets there, and stands on it and bumps into it till then: landing in a cave as it opened up, or
+	 * someone digging out the ground under you, flagged Glide, No Fall, Air Speed and Movement.
+	 */
+	private final java.util.ArrayDeque<Shown> espGone = new java.util.ArrayDeque<>();
+	/** The most ticks of those we keep for a client that doesn't answer its pings. */
+	private static final int ESP_GONE_MAX = 100;
+
+	/** Looks at Anti-ESP's fake fill around the player every tick, so nothing it shows for real gets missed. True if it showed some. */
+	private boolean espTick() {
+		if (espTest == null && (espBroken || !antiEspHolds() || !espInit())) {
+			if (!espNear.isEmpty()) espNear.clear();
+			return false;
+		}
+		var before = espNear;
+		espNear = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+		int minBefore = espMinSection;
+		espSnapshot();
+		if (before.isEmpty() || minBefore != espMinSection) return false;
 		ServerPlayer p = ac.player();
-		if (p == null) return;
 		int cx = net.minecraft.util.Mth.floor(p.getX()) >> 4, cz = net.minecraft.util.Mth.floor(p.getZ()) >> 4;
-		int rtt = ac.lag.pingMs();
-		long until = now + 4 + (long) Math.ceil((rtt < 0 ? 300 : rtt) * 1.5 / 50.0);
-		for (var e : espPrev.long2ObjectEntrySet()) {
+		it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<long[][]> shown = null;
+		for (var e : before.long2ObjectEntrySet()) {
 			long k = e.getLongKey();
 			// a chunk that just left the area we look at wasn't shown, the player only moved
 			if (Math.abs((int) k - cx) > 1 || Math.abs((int) (k >>> 32) - cz) > 1) continue;
 			long[][] was = e.getValue(), is = espNear.get(k), g = null;
 			for (int s = 0; s < was.length; s++) {
-				long[] a = was[s];
-				if (a == null) continue;
-				long[] b = is != null && s < is.length ? is[s] : null;
+				long[] a = was[s], b = is != null && s < is.length ? is[s] : null;
+				if (a == null || a == b) continue;
 				for (int j = 0; j < a.length; j++) {
 					long gone = a[j] & ~(b != null && j < b.length ? b[j] : 0L);
 					if (gone == 0) continue;
-					if (g == null) {
-						g = espGone.get(k);
-						if (g == null || g.length < was.length) {
-							long[][] n = new long[was.length][];
-							if (g != null) System.arraycopy(g, 0, n, 0, g.length);
-							g = n;
-							espGone.put(k, g);
-						}
-					}
+					if (g == null) g = new long[was.length][];
 					if (g[s] == null) g[s] = new long[a.length];
-					else if (g[s].length < a.length) g[s] = java.util.Arrays.copyOf(g[s], a.length);
-					g[s][j] |= gone;
+					g[s][j] = gone;
 				}
 			}
-			if (g != null) espGoneUntil.put(k, until);
+			if (g == null) continue;
+			if (shown == null) shown = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+			shown.put(k, g);
 		}
+		if (shown == null) return false;
+		espGone.add(new Shown(shown));
+		if (espGone.size() > ESP_GONE_MAX) espGone.poll();
+		return true;
 	}
 
 	private void espSnapshot() {
-		espNear.clear();
 		ServerPlayer p = ac.player();
-		if (p == null) return;
 		espMinSection = p.level().getMinY() >> 4;
 		int cx = net.minecraft.util.Mth.floor(p.getX()) >> 4, cz = net.minecraft.util.Mth.floor(p.getZ()) >> 4;
+		var test = espTest;
 		try {
-			synchronized (espLock) {
-				Object v = espExisting.invoke(null, p.getUUID());
+			synchronized (test != null ? test : espLock) {
+				Object v = test != null ? test.apply(p.getUUID()) : espExisting.invoke(null, p.getUUID());
 				if (v == null) return;
-				Object view = espCaves.get(v);
-				if (!(espCovered.get(view) instanceof it.unimi.dsi.fastutil.longs.Long2ObjectMap<?> cov)) return;
-				Object pen = espPending.get(view);
+				Object view = test != null ? null : espCaves.get(v);
+				if (!((test != null ? ((Object[]) v)[0] : espCovered.get(view)) instanceof it.unimi.dsi.fastutil.longs.Long2ObjectMap<?> cov)) return;
+				Object pen = test != null ? ((Object[]) v)[1] : espPending.get(view);
 				it.unimi.dsi.fastutil.longs.Long2ObjectMap<?> queued = pen instanceof it.unimi.dsi.fastutil.longs.Long2ObjectMap<?> q ? q : null;
 				if (cov.isEmpty() && (queued == null || queued.isEmpty())) return;
 				for (int dx = -1; dx <= 1; dx++)

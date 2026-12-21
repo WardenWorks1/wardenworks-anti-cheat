@@ -22,13 +22,7 @@ public final class Lag {
 	private int sent, confirmed;
 	private final ArrayDeque<long[]> pending = new ArrayDeque<>();
 	private boolean dirty;
-	/** A late stamp was handed out: ping at the end of the next tick too (see {@link #stampLate()}). */
-	private boolean pingNextTick;
 	private long lastPingNanos;
-	/** The pings at the end of a server tick, counted on their own: sent, read back in order, answered. */
-	private int endsSent, endsRead, endsConfirmed;
-	/** Set in stamps from {@link #stampLate()}: those count the pings at the end of a tick, not all of them. */
-	private static final int LATE = 1 << 30;
 	/** Smoothed round trip time in ms, from our own pings. */
 	private double rttMs = -1;
 	private long lastRttMs;
@@ -49,22 +43,18 @@ public final class Lag {
 		return Math.max(sent, h.pingsOut());
 	}
 
-	/**
-	 * Stamp for a packet another plugin holds back until its next tick (Anti-ESP does that with block and chunk
-	 * packets). It goes out after the ping at the end of this tick, so only the one at the end of the next tick counts.
-	 * Not just "one ping later": knockback, crystals and totems get pings of their own in between, and then a block
-	 * counted as changed on the client a tick too early.
-	 */
-	public int stampLate() {
-		stamp();
-		pingNextTick = true;
-		var h = ac.handler;
-		return LATE | (h == null || h.draining() ? endsRead : endsSent) + 1;
+	/** End-of-tick pings sent, and the ones that really went out by now. */
+	private int tickPings, tickPingsOut;
+
+	/** Makes sure this tick ends with a ping. Returns which one that is (see ClientWorld.tickPing). */
+	public int wantTickPing() {
+		dirty = true;
+		return tickPings + 1;
 	}
 
 	/** Has the client surely got the change with this stamp? */
 	public boolean has(int stamp) {
-		return (stamp & LATE) != 0 ? endsConfirmed > (stamp & ~LATE) : confirmed - stamp > 0;
+		return confirmed - stamp > 0;
 	}
 
 	public int confirmed() {
@@ -86,36 +76,32 @@ public final class Lag {
 		return sent;
 	}
 
-	/** The ping at the end of a server tick. */
-	private void pingNow() {
+	/** Sends a ping now, so a change sent right after it can be told apart from older ones. */
+	public void pingNow() {
 		long now = System.nanoTime();
 		dirty = false;
 		lastPingNanos = now;
-		endsSent++;
+		tickPings++;
 		if (ac.handler != null) {
 			// numbered when it goes out (see NetHandler), so the numbers follow the real order on the wire
 			ac.conn.send(new ClientboundPingPacket(dev.wardenworks.anticheat.platform.NetHandler.PLACEHOLDER));
 			return;
 		}
 		int index = sent++;
-		endsRead++;
-		pending.add(new long[] {index, now, 1});
+		pending.add(new long[] {index, now});
 		ac.conn.send(new ClientboundPingPacket(ID_BASE | (index & 0xFFFF)));
 	}
 
 	/** One of our pings went out with this number (read in order on the server thread). */
-	public void pingOut(int index, long nanos, boolean tickEnd) {
-		if (tickEnd) endsRead++;
-		pending.add(new long[] {index, nanos, tickEnd ? 1 : 0});
+	public void pingOut(int index, long nanos, boolean endOfTick) {
+		pending.add(new long[] {index, nanos});
 		sent = index + 1;
+		if (endOfTick) ac.world.tickPing(index, ++tickPingsOut);
 	}
 
 	/** End of a server tick: ping if something changed, and at least once a second. */
 	public void endServerTick() {
-		boolean again = pingNextTick;
-		pingNextTick = false;
 		if (dirty || System.nanoTime() - lastPingNanos > 1_000_000_000L) pingNow();
-		if (again) dirty = true;
 	}
 
 	/**
@@ -149,7 +135,6 @@ public final class Lag {
 		for (int i = 0; i <= skip; i++) {
 			p = pending.poll();
 			confirmed++;
-			if (p[2] != 0) endsConfirmed++;
 		}
 		long ms = Math.max(0, (arrivedNanos - p[1]) / 1_000_000L);
 		lastRttMs = ms;

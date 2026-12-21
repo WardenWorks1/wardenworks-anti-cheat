@@ -50,6 +50,10 @@ public class SelfTest {
 			Bot b = bots.get(ac.uuid());
 			if (b != null) b.flagged(text, ac.clientTicks);
 		};
+		dev.wardenworks.anticheat.world.ClientWorld.espTest = id -> {
+			Bot b = bots.get(id);
+			return b == null || b.esp == null ? null : new Object[] {b.esp.covered, null};
+		};
 		ServerLevel level = server.overworld();
 		GameRules g = level.getGameRules();
 		//#if MC >= 1.21.11
@@ -152,6 +156,7 @@ public class SelfTest {
 			long now = System.nanoTime();
 			for (Bot b : r.bots) {
 				try {
+					b.antiEspTick();
 					b.runDueTicks(now);
 				} catch (Throwable e) {
 					b.notes.add("error: bot crashed: " + e);

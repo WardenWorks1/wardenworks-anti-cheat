@@ -59,10 +59,11 @@ public final class NetHandler extends ChannelDuplexHandler {
 			//#endif
 	);
 
-	/** The ping at the end of a server tick, numbered here when it goes out. */
+	/** Main-thread ping, numbered here when it goes out. */
 	public static final int PLACEHOLDER = Lag.ID_BASE | 0xFFFF;
 
-	private record PingOut(int index, long nanos, boolean tickEnd) {
+	/** A ping of ours that went out; endOfTick for the one at the end of a server tick. */
+	private record PingOut(int index, long nanos, boolean endOfTick) {
 	}
 
 	public final Connection conn;
@@ -241,9 +242,9 @@ public final class NetHandler extends ChannelDuplexHandler {
 		return h;
 	}
 
-	private int nextPing(boolean tickEnd) {
+	private int nextPing(boolean endOfTick) {
 		int index = pingsOut;
-		out.add(new PingOut(index, System.nanoTime(), tickEnd));
+		out.add(new PingOut(index, System.nanoTime(), endOfTick));
 		pingsOut = index + 1;
 		return Lag.ID_BASE | (index & 0xFFFF);
 	}
@@ -322,7 +323,7 @@ public final class NetHandler extends ChannelDuplexHandler {
 			Object o;
 			while ((o = out.poll()) != null) {
 				if (o instanceof PingOut p) {
-					a.lag.pingOut(p.index(), p.nanos(), p.tickEnd());
+					a.lag.pingOut(p.index(), p.nanos(), p.endOfTick());
 				} else {
 					Outgoing.sent(a, (Packet<?>) o);
 				}
