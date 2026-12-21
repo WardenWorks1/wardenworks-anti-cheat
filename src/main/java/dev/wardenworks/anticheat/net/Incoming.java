@@ -130,7 +130,7 @@ public final class Incoming {
 			else if (packet instanceof ServerboundInteractPacket || dev.wardenworks.anticheat.checks.Combat.isAttack(packet)) ac.combat.afterInteract(packet);
 			else if (packet instanceof ServerboundUseItemPacket || packet instanceof ServerboundUseItemOnPacket) {
 				ac.combat.afterUse();
-				ac.movement.afterUse();
+				ac.movement.afterUse(packet instanceof ServerboundUseItemPacket u ? u.getHand() : ((ServerboundUseItemOnPacket) packet).getHand());
 			}
 		} catch (Throwable t) {
 			AntiCheat.bug("after " + packet.type().id() + " from " + ac.name(), t);

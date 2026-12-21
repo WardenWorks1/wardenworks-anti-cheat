@@ -317,6 +317,31 @@ final class Scenarios {
 				if (t == 250 && bb.using) bb.release();
 			};
 		}));
+		l.add(new Scenario("use_refused", 260, r -> {
+			// eats and blocks where a plugin doesn't allow it (a protected spawn): the client starts anyway, slows down and
+			// only stops when it hears about it
+			Bot b = r.bot("", 0.5, 0, 0.5, 0, 140, 30);
+			b.player.getFoodData().setFoodLevel(10);
+			b.player.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.BREAD, 16));
+			java.util.UUID id = b.uuid;
+			org.bukkit.Bukkit.getPluginManager().registerEvent(org.bukkit.event.player.PlayerInteractEvent.class, new org.bukkit.event.Listener() {
+			}, org.bukkit.event.EventPriority.LOW, (x, e) -> {
+				if (e instanceof org.bukkit.event.player.PlayerInteractEvent i && i.getPlayer().getUniqueId().equals(id)) i.setCancelled(true);
+			}, org.bukkit.Bukkit.getPluginManager().getPlugins()[0]);
+			Bot.Script w = wander(r, 71);
+			int[] slowed = {0};
+			b.script = (bb, t) -> {
+				w.tick(bb, t);
+				if (t == 130) b.player.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.SHIELD));
+				if (bb.using) slowed[0]++;
+				if (t > 20 && t % 60 < 45) {
+					if (!bb.using && t % 4 == 0) bb.useItem(true);
+				} else if (bb.using) {
+					bb.release();
+				}
+			};
+			r.check(() -> slowed[0] < 40 ? "used for only " + slowed[0] + " ticks" : null);
+		}));
 		l.add(new Scenario("shield", 240, r -> {
 			Bot b = r.bot("", 0.5, 0, 0.5, 0, 60, 15);
 			b.player.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.SHIELD));

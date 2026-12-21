@@ -146,6 +146,15 @@ public final class Movement {
 	private final int[] handStamp = {-1, -1};
 	private final long[] handGotTick = {Long.MIN_VALUE, Long.MIN_VALUE};
 	private boolean staleNotUsing;
+	/**
+	 * A use the server turned down (a plugin cancelled it, a protected spawn): the client started eating or blocking
+	 * anyway and walks slowly until it hears about it. The item, its hand, how long it can last (client ticks), and the
+	 * first "not using" sent since.
+	 */
+	private ItemStack refused = ItemStack.EMPTY;
+	private net.minecraft.world.InteractionHand refusedHand = net.minecraft.world.InteractionHand.MAIN_HAND;
+	private long refusedUntil = -1;
+	private int refusedStamp = -1;
 	private ItemStack useStack = ItemStack.EMPTY;
 	private final ArrayDeque<Vec3> history = new ArrayDeque<>();
 	private boolean sprintFlagged;
@@ -404,11 +413,13 @@ public final class Movement {
 
 	public void slotChanged() {
 		gSlot = true;
+		if (refusedHand == net.minecraft.world.InteractionHand.MAIN_HAND) refusedUntil = Math.min(refusedUntil, ac.clientTicks + 1);
 	}
 
 	/** The client let go of an item (bow, food, trident...). */
 	public void released() {
 		gRelease = true;
+		refusedUntil = Math.min(refusedUntil, ac.clientTicks + 1);
 		ServerPlayer p = ac.player();
 		float strength = p.isUsingItem() ? EnchantmentHelper.getTridentSpinAttackStrength(p.getUseItem(), p) : 0;
 		if (strength > 0) {
@@ -419,8 +430,18 @@ public final class Movement {
 	}
 
 	/** Vanilla handled an item use: note when the server (and so the client) started using. */
-	public void afterUse() {
+	public void afterUse(net.minecraft.world.InteractionHand hand) {
 		ServerPlayer p = ac.player();
+		if (!p.isUsingItem()) {
+			ItemStack held = p.getItemInHand(hand);
+			int length = held.isEmpty() ? 0 : held.getUseDuration(p);
+			if (length > 0) {
+				refused = held.copy();
+				refusedHand = hand;
+				refusedUntil = ac.clientTicks + length;
+				refusedStamp = -1;
+			}
+		}
 		if (p.isUsingItem() && p.getTicksUsingItem() == 0) {
 			// the client may still get the "not using" from the last use after it started this one
 			staleNotUsing = notUsingStamp >= 0 && ac.lag.confirmed() - notUsingStamp <= 0;
@@ -528,8 +549,10 @@ public final class Movement {
 		for (SynchedEntityData.DataValue<?> v : d.packedItems()) {
 			if (v.id() == SimPlayer.FLAGS_ID || v.id() == SimPlayer.POSE_ID || v.id() == SimPlayer.LIVING_FLAGS_ID) keep.add(v);
 			if (v.id() == SimPlayer.LIVING_FLAGS_ID && v.value() instanceof Byte b) {
-				if ((b & 1) == 0) notUsingStamp = ac.lag.stamp();
-				else if (usingStamp < 0) usingStamp = ac.lag.stamp();
+				if ((b & 1) == 0) {
+					notUsingStamp = ac.lag.stamp();
+					if (refusedStamp < 0) refusedStamp = notUsingStamp;
+				} else if (usingStamp < 0) usingStamp = ac.lag.stamp();
 			}
 		}
 		if (keep.isEmpty()) return;
@@ -1852,6 +1875,11 @@ public final class Movement {
 		boolean server = pl.isUsingItem();
 		if (server) useStack = pl.getUseItem();
 		if (surelyUsing()) return new boolean[] {true};
+		// the client may think it's using what the server turned down (it only makes it slower)
+		if (!server && ac.clientTicks <= refusedUntil && !(refusedStamp >= 0 && ac.lag.has(refusedStamp))) {
+			useStack = refused;
+			return new boolean[] {false, true};
+		}
 		if (server || ac.clientTicks - lastUsing < 40) return useStack.isEmpty() ? new boolean[] {false} : new boolean[] {false, true};
 		return new boolean[] {false};
 	}
