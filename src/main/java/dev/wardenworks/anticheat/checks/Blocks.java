@@ -13,6 +13,7 @@ import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Pose;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
@@ -43,6 +44,14 @@ public final class Blocks {
 	private BlockPos digPos;
 	private long digStart;
 	private float digRate;
+	/** Ticks the client waits after finishing a block before it digs on (MultiPlayerGameMode.destroyDelay). */
+	private static final int DIG_WAIT = 5;
+	/** The client tick it last finished a block at. */
+	private long finished = Long.MIN_VALUE / 2;
+	/** Main hand swings since it last started a block. */
+	private int swings;
+	/** Goes up with every block that broke a tick too fast, down with every normal one. */
+	private double quick;
 	/** Breaking and clicking blocks is refused until this client tick. */
 	private long lockUntil;
 	/** The block the client last started breaking and hasn't finished or stopped. */
@@ -61,6 +70,10 @@ public final class Blocks {
 
 	public Blocks(AcPlayer ac) {
 		this.ac = ac;
+		haste = new Lagged(ac, 0);
+		fatigue = new Lagged(ac, 1);
+		efficiency = new Lagged(ac, 0);
+		breakSpeed = new Lagged(ac, 1);
 	}
 
 	/** Returns true to drop the packet. */
@@ -86,6 +99,7 @@ public final class Blocks {
 			case START_DESTROY_BLOCK -> {
 				BlockPos was = startPos;
 				startPos = pos;
+				swings = 0;
 				g.pastDrop = "breaking a block";
 				if (ac.keyAction("breaking a block") || ac.outOfOrder("start breaking") || ac.inMenu("started breaking a block")) return refuse(pos, p.getSequence(), null);
 				// finishing a block is the last thing the keys do in a tick: the next one starts next tick at the soonest
@@ -129,6 +143,11 @@ public final class Blocks {
 				startPos = null;
 				boolean again = g.stoppedDigging;
 				g.stoppedDigging = true;
+				// After a finished block the client waits 5 ticks before it digs again, no matter if the button is held
+				// or clicked again: it can start the next block, but the progress only moves after that. So this is the
+				// most ticks it can have dug. Counted even when we refuse the block, the client waits all the same.
+				long room = ac.clientTicks - finished - DIG_WAIT;
+				if (!ac.mightBeCreative()) finished = ac.clientTicks;
 				g.pastDrop = "breaking a block";
 				if (ac.keyAction("breaking a block") || ac.outOfOrder("finish breaking") || ac.inMenu("broke a block") || ac.clientTicks < lockUntil) {
 					return refuse(pos, p.getSequence(), null);
@@ -142,43 +161,56 @@ public final class Blocks {
 					if (i < 0) {
 						bad = "finished breaking a block it never started";
 					} else {
-						float r = rate(pos);
-						long ticks = ac.clientTicks - memFrom[i] + 1;
+						double r = rate(pos) * boost(pos, memFrom[i]);
+						long ticks = Math.min(ac.clientTicks - memFrom[i] + 1, room);
 						if ((ticks + 1) * (double) r < 1 - 1e-4) {
-							bad = "finished a block it came back to in " + ticks + " ticks, needs " + (int) Math.ceil(1 / Math.max(r, 1e-6));
+							bad = "finished a block it came back to in " + Math.max(ticks, 0) + " ticks, needs " + (int) Math.ceil(1 / Math.max(r, 1e-6));
 						}
 					}
 					if (bad != null && ac.flag(Check.BREAK, "Instant Rebreak", 1, bad)) return refuse(pos, p.getSequence(), null);
 				}
 				// finishing waits 5 ticks before it digs the same spot again
-				remember(pos, ac.clientTicks + 5);
+				remember(pos, ac.clientTicks + DIG_WAIT);
 				if (again && ac.wrongOrder("Fast Break", "finished two blocks in one tick")) return refuse(pos, p.getSequence(), null);
 				if (ac.movement.surelyUsing() && ac.flag(Check.BUSY, "Multitask", 1, "broke a block while using " + ac.player().getUseItem().getHoverName().getString())) {
 					return refuse(pos, p.getSequence(), null);
 				}
 				if (digPos == null || !digPos.equals(pos) || ac.mightBeCreative()) return false;
-				digRate = Math.max(digRate, rate(pos));
-				long ticks = ac.clientTicks - digStart + 1;
+				double best = Math.max(digRate, rate(pos)) * boost(pos, digStart);
+				long held = ac.clientTicks - digStart + 1, ticks = Math.min(held, room);
 				BlockPos was = digPos;
 				digPos = null;
-				// Haste the server took away (ran out, walked off from the beacon) that the client may still have had
-				// while it dug: it digs that fast until it hears about it
-				int cur = hasteNow(), left = hasteLeft(digStart);
-				if (left > cur) digRate *= (float) ((1 + 0.2 * left) / (1 + 0.2 * cur));
+				int need = (int) Math.ceil((1 - 1e-4) / Math.max(best, 1e-6));
 				// the client adds its break speed once per tick and finishes at 100%; one tick of slack for lag in effects
-				if ((ticks + 1) * (double) digRate < 1 - 1e-4) {
-					int need = (int) Math.ceil(1 / Math.max(digRate, 1e-6));
-					String type = ac.player().hasEffect(dev.wardenworks.anticheat.platform.Fx.MINING_FATIGUE) ? "Anti Fatigue" : "Fast Break";
-					String detail = "broke a block in " + ticks + " ticks, needs " + need;
-					// as fast as Haste it doesn't have: a cheat that gives itself Haste on its own screen (the server never
-					// sees that, only the digging). Haste from a beacon or a conduit is on the server, so it's in the speed.
-					int has = Math.max(cur, left);
-					int h = type.equals("Fast Break") ? hasteFits(ticks, digRate, has) : 0;
-					if (h > 0) {
-						type = "Haste";
-						detail += " (as fast as Haste " + ROMAN[h] + ", it " + (has > 0 ? "only has Haste " + ROMAN[Math.min(has, 5)] : "has no Haste") + ")";
+				if ((ticks + 1) * best < 1 - 1e-4) {
+					String type = "Fast Break", detail;
+					if ((held + 1) * best < 1 - 1e-4) {
+						detail = "broke a block in " + held + " ticks, needs " + need;
+						// as fast as Haste it doesn't have: a cheat that gives itself Haste on its own screen (the server never
+						// sees that, only the digging). Haste from a beacon or a conduit is on the server, so it's in the speed.
+						int has = (int) haste.best(digStart, hasteNow());
+						int h = hasteFits(held, best, has);
+						if (ac.player().hasEffect(dev.wardenworks.anticheat.platform.Fx.MINING_FATIGUE)) {
+							type = "Anti Fatigue";
+						} else if (h > 0) {
+							type = "Haste";
+							detail += " (as fast as Haste " + ROMAN[h] + ", it " + (has > 0 ? "only has Haste " + ROMAN[Math.min(has, MAX_HASTE)] : "has no Haste") + ")";
+						}
+					} else {
+						detail = "broke the next block " + (room + DIG_WAIT) + " ticks after the last one, needs " + (need + DIG_WAIT) + " (skipped the wait between blocks)";
 					}
 					if (ac.flag(Check.BREAK, type, 1, detail)) return refuse(was, p.getSequence(), null);
+					return false;
+				}
+				// That slack is a lot on a block that only takes a few ticks, so only a block or two get it. Starting a
+				// block with the button held doesn't dig yet that tick, a new click does. Every tick it digs swings the
+				// arm once, and a new click once more, so the swings tell which it was.
+				long dug = swings > 0 ? Math.min(ticks, Math.max(swings, ticks - 1)) : ticks;
+				if (dug >= need) {
+					quick = Math.max(0, quick - 0.5);
+				} else if (++quick >= 3) {
+					quick = 2;
+					if (ac.flag(Check.BREAK, "Fast Break", 1, "keeps breaking blocks a tick too fast, this one in " + dug + ", needs " + need)) return refuse(was, p.getSequence(), null);
 				}
 				return false;
 			}
@@ -406,35 +438,70 @@ public final class Blocks {
 		return a;
 	}
 
-	private static final String[] ROMAN = {"", "I", "II", "III", "IV", "V"};
+	private static final String[] ROMAN = {"", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"};
+	private static final int MAX_HASTE = 10;
 
 	/** Haste and Conduit Power levels we last told the client (0 for none). */
 	private int sentHaste, sentConduit;
-	/** The level the client had before the server last took Haste away or lowered it, and when the client got that. */
-	private int hasteDropFrom;
-	private int hasteDropStamp = -1;
-	private long hasteGotTick = -1;
+	/** What the client digs with that the server may have taken away already: see {@link #boost}. */
+	private final Lagged haste, fatigue, efficiency, breakSpeed;
 
 	/** An effect packet for this player; level 0 when it's removed. */
 	public void effectSent(net.minecraft.core.Holder<net.minecraft.world.effect.MobEffect> e, int level) {
-		boolean haste = e.equals(dev.wardenworks.anticheat.platform.Fx.HASTE), conduit = e.equals(net.minecraft.world.effect.MobEffects.CONDUIT_POWER);
-		if (!haste && !conduit) return;
-		int before = Math.max(sentHaste, sentConduit);
-		if (haste) sentHaste = level;
-		else sentConduit = level;
-		if (Math.max(sentHaste, sentConduit) >= before) return;
-		// dropped again before the client got the last drop: it may still have the higher one
-		hasteDropFrom = hasteDropStamp >= 0 && hasteGotTick < 0 ? Math.max(hasteDropFrom, before) : before;
-		hasteDropStamp = ac.lag.stamp();
-		hasteGotTick = -1;
+		if (e.equals(dev.wardenworks.anticheat.platform.Fx.MINING_FATIGUE)) {
+			fatigue.sent(fatigued(level));
+			return;
+		}
+		if (e.equals(dev.wardenworks.anticheat.platform.Fx.HASTE)) sentHaste = level;
+		else if (e.equals(net.minecraft.world.effect.MobEffects.CONDUIT_POWER)) sentConduit = level;
+		else return;
+		haste.sent(Math.max(sentHaste, sentConduit));
 	}
 
-	/** The Haste level the client may still have had at some point since that tick, from before the server dropped it. */
-	private int hasteLeft(long since) {
-		if (hasteDropStamp < 0) return 0;
-		if (hasteGotTick < 0 && ac.lag.has(hasteDropStamp)) hasteGotTick = ac.clientTicks;
-		// it digs with the old level until the tick after it got the drop
-		return hasteGotTick < 0 || hasteGotTick + 1 >= since ? hasteDropFrom : 0;
+	/** Attributes for this player went out. The client gets the efficiency of the tool in hand this way too. */
+	public void attributesSent(net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket u) {
+		for (var a : u.getValues()) {
+			if (a.attribute().equals(Attributes.MINING_EFFICIENCY)) efficiency.sent(ac.player().getAttributeValue(Attributes.MINING_EFFICIENCY));
+			else if (a.attribute().equals(Attributes.BLOCK_BREAK_SPEED)) breakSpeed.sent(ac.player().getAttributeValue(Attributes.BLOCK_BREAK_SPEED));
+		}
+	}
+
+	/** An arm swing. */
+	public void swung(net.minecraft.world.InteractionHand hand) {
+		if (hand == net.minecraft.world.InteractionHand.MAIN_HAND) swings++;
+	}
+
+	/** What Mining Fatigue leaves of the break speed (Player.getDestroySpeed). */
+	private static double fatigued(int level) {
+		return switch (level) {
+			case 0 -> 1;
+			case 1 -> 0.3;
+			case 2 -> 0.09;
+			case 3 -> 0.0027;
+			default -> 8.1E-4;
+		};
+	}
+
+	/**
+	 * How much faster than the server thinks the client may have dug at some point since that tick, because it didn't
+	 * know yet that the server took Haste away, gave it Mining Fatigue, or that the tool it swapped to has a lower
+	 * efficiency. 1 when it knows it all.
+	 */
+	private double boost(BlockPos pos, long since) {
+		ServerPlayer pl = ac.player();
+		double has = hasteNow(), b = (1 + 0.2 * haste.best(since, has)) / (1 + 0.2 * has);
+		var f = pl.getEffect(dev.wardenworks.anticheat.platform.Fx.MINING_FATIGUE);
+		double tired = fatigued(f == null ? 0 : f.getAmplifier() + 1);
+		b *= fatigue.best(since, tired) / tired;
+		double speed = pl.getAttributeValue(Attributes.BLOCK_BREAK_SPEED);
+		if (speed > 0) b *= breakSpeed.best(since, speed) / speed;
+		double eff = pl.getAttributeValue(Attributes.MINING_EFFICIENCY), had = efficiency.best(since, eff);
+		if (had > eff) {
+			// only counts with a tool that's good for the block
+			double tool = pl.getMainHandItem().getDestroySpeed(dev.wardenworks.anticheat.platform.V.level(pl).getBlockState(pos));
+			if (tool > 1) b *= (tool + had) / (tool + eff);
+		}
+		return b;
 	}
 
 	/** The Haste level the server gave the player (beacon, conduit, commands), 0 for none. */
@@ -444,12 +511,12 @@ public final class Blocks {
 	}
 
 	/**
-	 * The lowest Haste level (up to V) that would let the client break it in that many ticks, or 0 if Haste can't
+	 * The lowest Haste level (up to X) that would let the client break it in that many ticks, or 0 if Haste can't
 	 * explain it. Haste multiplies the break speed by 1 + 0.2 per level (Player.getDestroySpeed).
 	 */
-	private int hasteFits(long ticks, float rate, int cur) {
+	private static int hasteFits(long ticks, double rate, int cur) {
 		double base = 1 + 0.2 * cur;
-		for (int h = cur + 1; h <= 5; h++) {
+		for (int h = cur + 1; h <= MAX_HASTE; h++) {
 			if ((ticks + 1) * rate * (1 + 0.2 * h) / base >= 1 - 1e-4) return h;
 		}
 		return 0;
@@ -696,7 +763,10 @@ public final class Blocks {
 			breakNow(pending);
 			pending = null;
 		}
-		if (hasteDropStamp >= 0 && hasteGotTick < 0 && ac.lag.has(hasteDropStamp)) hasteGotTick = ac.clientTicks;
+		haste.tick();
+		fatigue.tick();
+		efficiency.tick();
+		breakSpeed.tick();
 		if (digPos != null) {
 			if (ac.clientTicks - digStart > 20 * 60) digPos = null;
 			else digRate = Math.max(digRate, rate(digPos));

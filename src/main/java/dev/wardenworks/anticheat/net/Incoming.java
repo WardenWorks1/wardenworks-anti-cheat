@@ -74,7 +74,10 @@ public final class Incoming {
 				//#if MC >= 26.1
 				case net.minecraft.network.protocol.game.ServerboundAttackPacket p -> ac.combat.interact(p) | ac.pvp.entity(p);
 				//#endif
-				case ServerboundSwingPacket p -> ac.combat.swing(p.getHand());
+				case ServerboundSwingPacket p -> {
+					ac.blocks.swung(p.getHand());
+					yield ac.combat.swing(p.getHand());
+				}
 				case ServerboundPlayerActionPacket p -> ac.blocks.action(p) | ac.pvp.action(p);
 				case ServerboundUseItemOnPacket p -> {
 					boolean dropped = ac.blocks.useItemOn(p);

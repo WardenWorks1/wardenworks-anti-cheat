@@ -365,6 +365,48 @@ final class Scenarios {
 			b.player.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.IRON_PICKAXE));
 			b.script = miner(r, 1);
 		}));
+		// fast digging that's fine: deepslate with an efficiency V netherite pickaxe takes 3 ticks and the 5 tick wait
+		l.add(new Scenario("dig_hold", 300, r -> {
+			r.fill(-1, 0, 2, 1, 2, 4, Blocks.DEEPSLATE);
+			Bot b = r.bot("", 0.5, 0, 0.5, 0, 120, 40);
+			b.player.setItemSlot(EquipmentSlot.MAINHAND, fast(r, Items.NETHERITE_PICKAXE));
+			b.script = digger(r, true, false);
+			r.check(() -> broken(r, -1, 0, 2, 1, 2, 4) < 20 ? "only " + broken(r, -1, 0, 2, 1, 2, 4) + " of 27 broken" : null);
+		}));
+		l.add(new Scenario("dig_click", 300, r -> {
+			// clicks the next block right away, still in the wait
+			r.fill(-1, 0, 2, 1, 2, 4, Blocks.DEEPSLATE);
+			Bot b = r.bot("", 0.5, 0, 0.5, 0, 120, 40);
+			b.player.setItemSlot(EquipmentSlot.MAINHAND, fast(r, Items.NETHERITE_PICKAXE));
+			b.script = digger(r, false, true);
+			r.check(() -> broken(r, -1, 0, 2, 1, 2, 4) < 20 ? "only " + broken(r, -1, 0, 2, 1, 2, 4) + " of 27 broken" : null);
+		}));
+		l.add(new Scenario("dig_swap", 300, r -> {
+			// swaps to a plain pickaxe between blocks: with high ping it still digs with the old one's efficiency
+			r.fill(-1, 0, 2, 1, 2, 4, Blocks.DEEPSLATE);
+			Bot b = r.bot("", 0.5, 0, 0.5, 0, 300, 40);
+			b.player.getInventory().setItem(0, fast(r, Items.NETHERITE_PICKAXE));
+			b.player.getInventory().setItem(1, new ItemStack(Items.NETHERITE_PICKAXE));
+			Bot.Script dig = digger(r, true, false);
+			int[] slot = {0};
+			b.script = (bb, t) -> {
+				if (t >= 20 && t % 24 == 0 && !bb.midDig()) bb.slot(slot[0] = 1 - slot[0]);
+				dig.tick(bb, t);
+			};
+		}));
+		l.add(new Scenario("dig_effects", 300, r -> {
+			// Haste running out and Mining Fatigue starting while it digs, with high ping
+			r.fill(-1, 0, 2, 1, 2, 4, Blocks.DEEPSLATE);
+			Bot b = r.bot("", 0.5, 0, 0.5, 0, 300, 40);
+			b.player.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.NETHERITE_PICKAXE));
+			Bot.Script dig = digger(r, true, false);
+			b.script = (bb, t) -> {
+				if (t % 60 == 5) bb.player.addEffect(new MobEffectInstance(dev.wardenworks.anticheat.platform.Fx.HASTE, 400, 1));
+				if (t % 60 == 31) bb.player.removeEffect(dev.wardenworks.anticheat.platform.Fx.HASTE);
+				if (t % 60 == 43) bb.player.addEffect(new MobEffectInstance(dev.wardenworks.anticheat.platform.Fx.MINING_FATIGUE, 12, 0));
+				dig.tick(bb, t);
+			};
+		}));
 		l.add(new Scenario("dig_resume", 160, r -> {
 			// looks away halfway through a block, then back with the button held: vanilla finishes the spot it
 			// remembers with no new start, once it dug it again from 0
@@ -1029,6 +1071,12 @@ final class Scenarios {
 			// an iron pickaxe takes 8 ticks a stone: 90 ticks of digging is 11 at most
 			r.check(() -> byHalf[0] > 12 ? "the server let it break " + byHalf[0] + " stone in 90 ticks (legit 11)" : null);
 		}));
+		// the "donut-speed-mine" Meteor addon: Haste VII on its own screen and no wait between blocks, then each alone
+		l.add(new Scenario("x_speedmine", 200, r -> speedMine(r, Blocks.DEEPSLATE, true, 7, true, 10)));
+		l.add(new Scenario("x_speedmine_slow", 200, r -> speedMine(r, Blocks.DEEPSLATE, false, 7, true, 6)));
+		l.add(new Scenario("x_speedmine_nowait", 200, r -> speedMine(r, Blocks.DEEPSLATE, true, 0, true, 10)));
+		l.add(new Scenario("x_speedmine_haste", 200, r -> speedMine(r, Blocks.DEEPSLATE, false, 7, false, 6)));
+		l.add(new Scenario("x_speedmine_haste_quick", 200, r -> speedMine(r, Blocks.DEEPSLATE, true, 7, false, 10)));
 		l.add(new Scenario("x_nuker", 160, r -> {
 			r.fill(-1, 0, 2, 1, 2, 2, Blocks.STONE);
 			Bot b = r.bot("", 0.5, 0, 0.5, 0, 50, 10);
@@ -2214,6 +2262,57 @@ final class Scenarios {
 			}
 			bb.stop();
 		};
+	}
+
+	static ItemStack fast(Run r, net.minecraft.world.item.Item tool) {
+		ItemStack st = new ItemStack(tool);
+		st.enchant(r.level.registryAccess().lookupOrThrow(net.minecraft.core.registries.Registries.ENCHANTMENT)
+				.getOrThrow(net.minecraft.world.item.enchantment.Enchantments.EFFICIENCY), 5);
+		return st;
+	}
+
+	/** Digs through the 3x3x3 in front. {@code hold}: keeps the button down. {@code early}: clicks in the wait too. */
+	static Bot.Script digger(Run r, boolean hold, boolean early) {
+		return (bb, t) -> {
+			bb.stop();
+			if (t < 10) return;
+			for (int z = 2; z <= 4; z++) {
+				for (int y = 2; y >= 0; y--) {
+					for (int x = -1; x <= 1; x++) {
+						BlockPos p = r.at(x, y, z);
+						if (r.level.getBlockState(p).isAir() || bb.brokeLately(p)) continue;
+						Vec3 face = r.v(x + 0.5, y + 0.5, z);
+						if (bb.eye().distanceTo(face) > 4.0) {
+							if (!bb.midDig()) bb.press(true, false, false, false, false, false, false);
+							return;
+						}
+						bb.lookAt(face);
+						if (early ? !bb.midDig() : !bb.digging()) {
+							if (hold) bb.holdDig(p, Direction.NORTH);
+							else bb.startDig(p, Direction.NORTH);
+						}
+						return;
+					}
+				}
+			}
+		};
+	}
+
+	/** Speed mining the way the cheat does it: must be flagged, and break no more than {@code most} blocks. */
+	static void speedMine(Run r, net.minecraft.world.level.block.Block what, boolean eff, int haste, boolean noWait, int most) {
+		r.fill(-1, 0, 2, 1, 2, 4, what);
+		Bot b = r.bot("", 0.5, 0, 0.5, 0, 50, 10);
+		b.expect = "Break";
+		b.player.setItemSlot(EquipmentSlot.MAINHAND, eff ? fast(r, Items.NETHERITE_PICKAXE) : new ItemStack(Items.NETHERITE_PICKAXE));
+		b.cheats.selfHaste = haste;
+		b.cheats.noDigWait = noWait;
+		Bot.Script dig = digger(r, true, false);
+		int[] byHalf = {-1};
+		b.script = (bb, t) -> {
+			dig.tick(bb, t);
+			if (t == 100) byHalf[0] = broken(r, -1, 0, 2, 1, 2, 4);
+		};
+		r.check(() -> byHalf[0] > most ? "the server let it break " + byHalf[0] + " blocks in 90 ticks (legit " + most + ")" : null);
 	}
 
 	/** Puts the bot in a boat up in the air. Legit: it falls like a boat does. Cheat: it hangs there. */
