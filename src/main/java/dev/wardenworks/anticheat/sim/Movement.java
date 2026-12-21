@@ -1182,12 +1182,21 @@ public final class Movement {
 	 * never covers going up or down: someone who ignores knockback next to a mob farm still misses the lift.
 	 */
 	private static final double PUSH_SLACK = 0.03;
+	/** How much slower than we think the client may fall each tick, mid-air, without it counting. */
+	private static final double FALL_SHORT_SLACK = 0.01;
 
 	private double excess(@Nullable Vec3 claimed, Vec3 pred, double off, double allow) {
 		// no position in the packet: it says it stayed where it was last
 		Vec3 at = claimed != null ? claimed : clientLast;
-		if (at == null || allowSide <= 0) return off - allow;
+		if (at == null) return off - allow;
 		Vec3 d = at.subtract(pred);
+		// Falling a hair slower than we think, mid-air: a little room each tick, so small misses don't flag Glide. A
+		// glide cheat falls way slower than vanilla and misses by far more than this.
+		if (claimed != null && d.y > 0 && sim != null && !sim.onGround() && sim.getDeltaMovement().y < 0) {
+			d = new Vec3(d.x, Math.max(0, d.y - FALL_SHORT_SLACK), d.z);
+			off = d.length();
+		}
+		if (allowSide <= 0) return off - allow;
 		// A little room any way while something pushes: the client sees mobs a bit off from where we think, and the
 		// speed a push left carries into the next ticks. Misses of about 0.01 next to mobs flagged No Push.
 		double side = pushers.isEmpty() ? Math.max(0, Math.sqrt(d.x * d.x + d.z * d.z) - allow) : pushExcess(d.x, d.z, allow - allowSide + PUSH_SLACK);
