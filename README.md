@@ -18,7 +18,7 @@ Every tick it runs the player through a copy of vanilla's own movement code and 
 
 It catches fly, speed, step, spider, jesus, no fall, high jump, air jump, hover, glide, fast fall, reverse step, fast climb, fast swim, anti levitation, anti slowness, anti hunger, elytra fly, elytra speed, timer, blink, ping spoof, anti knockback, no push, no slow, omni sprint, keep sprint (too hungry or blind), safe walk, click tp, trident boost, auto totem, auto armor, chest swap, reach, aim, hitboxes, criticals, hitting through walls, multi aura, no swing, ghost hits, auto block, multitask, fast bow, attribute swap, fast break, instant rebreak, nuker, ghost hand, air place, scaffold, liquid interact, boat fly, boat speed, entity control, no rotate, no teleport, mace damage, arrow damage, slot spam, sprint spam and packets a real client can't send (like saying it's flying when it isn't allowed to, or hitting with a chest open). Each flag says which one it was.
 
-Every flag does something, every time. Bad movement gets put back to the last spot where the player was legit, and if they keep at it they go back further. No fall gets its fall damage back, even when it gets put back all the way down. Bad hits, breaks and clicks get cancelled, and items moved with no inventory open get put back. After an aim, wall or no swing flag their hits get cancelled for a second, and for 5 seconds if it happens again soon after. Staff get an alert in chat right away.
+Every flag does something, every time. Bad movement gets put back to the last spot where the player was legit, and if they keep at it they go back further. No fall gets its fall damage back, even when it gets put back all the way down. Bad hits, breaks and clicks get cancelled, and totems or armor swapped with no inventory open get put back. After an aim, wall or no swing flag their hits get cancelled for a second, and for 5 seconds if it happens again soon after. Staff get an alert in chat right away.
 
 Bedrock players (Geyser/Floodgate), players on other versions through ViaVersion and NPCs from other plugins aren't checked.
 
@@ -30,7 +30,7 @@ A kill aura that stands still, aims right at its target and sends everything in 
 
 Blink that lasts less than about 3 seconds looks the same as a lag spike, so only longer ones get caught. The moves still get checked either way, so they can't end up anywhere they couldn't walk. Ping spoof gets caught once a player stops answering pings for 30 seconds.
 
-Mods that move items with no inventory open (like auto refill in Inventory Profiles Next) will get flagged. Put `"Inventory"` in `silentChecks` if your players use those.
+Mods that swap totems or armor with no inventory open will get flagged. Put `"Inventory"` in `silentChecks` if your players use those.
 
 ## Commands
 

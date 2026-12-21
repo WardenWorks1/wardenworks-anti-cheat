@@ -155,7 +155,7 @@ public final class Config {
 				  // Tab-complete requests per second. Extra ones are quietly ignored.
 				  "tabCompletesPerSecond": %d,
 
-				  // Checks to turn off, like ["InvMove", "Timer"]. Names are in /anticheat checks.
+				  // Checks to turn off, like ["Inventory", "Timer"]. Names are in /anticheat checks.
 				  "disabledChecks": %s,
 
 				  // Checks that only write to the log, like ["Aim"].

@@ -23,7 +23,6 @@ public enum Check {
 	PLACE("Place", Tier.CERTAIN, 0.2),
 	BREAK("Break", Tier.CERTAIN, 0.2),
 	NUKER("Nuker", Tier.CERTAIN, 0.2),
-	INVMOVE("InvMove", Tier.STRONG, 0.1),
 	BADPACKETS("BadPackets", Tier.CERTAIN, 0.02),
 	PONG("Pong", Tier.CERTAIN, 0.02),
 	FLOOD("Flood", Tier.CERTAIN, 0.02),

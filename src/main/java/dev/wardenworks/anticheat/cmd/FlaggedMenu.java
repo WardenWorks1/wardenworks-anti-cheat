@@ -64,7 +64,7 @@ public final class FlaggedMenu extends ChestMenu {
 		MOVEMENT("movement", Set.of("Movement", "Fly", "Speed", "Velocity", "Ground", "Timer", "Sprint", "Vehicle")),
 		COMBAT("combat", Set.of("Reach", "Aim", "Wall", "Multi", "Swing", "Ghost", "Busy")),
 		BLOCKS("blocks", Set.of("Place", "Break", "Nuker")),
-		PACKETS("packets and inventory", Set.of("Order", "BadPackets", "Pong", "Flood", "InvMove"));
+		PACKETS("packets and inventory", Set.of("Order", "BadPackets", "Pong", "Flood", "Inventory", "InvMove"));
 
 		final String label;
 		final Set<String> checks;

@@ -179,7 +179,7 @@ public final class Combat {
 		}
 		// Behind walls from every eye, whichever way it looks: that needs no rotation, so it's stopped right away.
 		boolean walled = !player.isPassenger() && hidden(eyes, box, range + slack);
-		boolean acted = walled && ac.flag(Check.WALL, "Hit Through Wall", 1, "hit " + name(target) + " behind a wall");
+		boolean acted = walled && ac.flag(Check.WALL, "Hit Through Wall", 1, "hit " + name(target) + " behind a wall" + hitBlock(level));
 		drop |= acted && AntiCheat.config.cancelBadHits;
 		// checked at the end of the tick even when it's dropped, so a lock keeps going while the cheat does
 		if (!player.isPassenger()) hits.add(new Hit(id, box, range, eyes, name(target), walled, acted));
@@ -356,7 +356,7 @@ public final class Combat {
 				late(Check.AIM, near ? "Hitboxes" : "Kill Aura", 1, String.format(Locale.ROOT, "hit %s but looked away from it (yaw %.1f, pitch %.1f)", h.name, yaw, pitch));
 			} else if (!clear) {
 				if (h.acted) lock(Lock.SHORT);
-				else if (!h.walled) late(Check.WALL, "Hit Through Wall", 1, "hit " + h.name + " through a block");
+				else if (!h.walled) late(Check.WALL, "Hit Through Wall", 1, "hit " + h.name + " through a block" + hitBlock(dev.wardenworks.anticheat.platform.V.level(ac.player())));
 			}
 		}
 	}
@@ -509,7 +509,10 @@ public final class Combat {
 		BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
 		for (int steps = 0; steps < 64; steps++) {
 			m.set(x, y, z);
-			if (!m.equals(eyePos) && !m.equals(skip) && solidHit(level, m, ctx, eye, end, margin)) return true;
+			if (!m.equals(eyePos) && !m.equals(skip) && solidHit(level, m, ctx, eye, end, margin)) {
+				hitBlock = m.immutable();
+				return true;
+			}
 			if (x == ex && y == ey && z == ez) break;
 			if (tmx < tmy && tmx < tmz) {
 				x += sx;
@@ -523,6 +526,14 @@ public final class Combat {
 			}
 		}
 		return false;
+	}
+
+	/** The last block {@link #blocked} found in the way. */
+	private @Nullable BlockPos hitBlock;
+
+	/** For the flag's text: which block was in the way. */
+	private String hitBlock(ServerLevel level) {
+		return hitBlock == null ? "" : " (" + level.getBlockState(hitBlock).getBlock().getName().getString() + " at " + hitBlock.toShortString() + ")";
 	}
 
 	private boolean solidHit(ServerLevel level, BlockPos pos, CollisionContext ctx, Vec3 from, Vec3 to, double margin) {
