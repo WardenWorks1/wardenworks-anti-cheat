@@ -57,6 +57,8 @@ public final class ClientEntities {
 		/** Pushes the player on the client (a mob, not an armor stand): how wide, and pushes a tick (players 2). 0 if not. */
 		double pushWidth;
 		int pushes;
+		/** An end crystal, and whether this client hit it (client mods take a crystal away the moment they hit it). */
+		boolean crystal, crystalHit;
 		/** Where its middle may be, over all positions kept (kept up to date while boundsOk). */
 		double minX, minZ, maxX, maxZ;
 		boolean boundsOk;
@@ -107,6 +109,23 @@ public final class ClientEntities {
 	public boolean known(int id) {
 		Tracked t = map.get(id);
 		return t != null;
+	}
+
+	/**
+	 * The box of an end crystal the client has or had until a moment ago, or null if this isn't one. The server may
+	 * have taken it away already (someone else blew it up) while the client still sees it and hits it.
+	 */
+	public @Nullable AABB crystalBox(int id) {
+		Tracked t = map.get(id);
+		if (t == null || !t.crystal || t.positions.isEmpty()) return null;
+		Vec3 at = t.last();
+		return new AABB(at.x - 1, at.y, at.z - 1, at.x + 1, at.y + 2, at.z + 1);
+	}
+
+	/** The client hit this crystal: a mod like Crystal Optimizer takes it away right then, so it may not see it anymore. */
+	public void crystalHit(int id) {
+		Tracked t = map.get(id);
+		if (t != null && t.crystal) t.crystalHit = true;
 	}
 
 	/** The respawn that last cleared the list: the client may still have the old world's entities until it has it. */
@@ -197,6 +216,7 @@ public final class ClientEntities {
 		// sent again before the client surely let go of the old one: it may still have that one
 		Tracked old = map.get(p.getId());
 		t.spawnStamp = old != null ? old.spawnStamp : t.positions.get(0).stamp;
+		t.crystal = p.getType() == net.minecraft.world.entity.EntityType.END_CRYSTAL;
 		map.put(p.getId(), t);
 		gone.remove(p.getId());
 		if (AntiCheat.server != null) {
@@ -362,11 +382,12 @@ public final class ClientEntities {
 
 	/**
 	 * The box the entity surely is in on the client: only when it has had one spot for a while (the client finished
-	 * moving it there) and no size change is on its way. Null otherwise.
+	 * moving it there) and no size change is on its way. Null otherwise, and for a crystal it hit (it may be gone
+	 * there while the server still has it).
 	 */
 	public @Nullable AABB settledBox(int id, double width, double height) {
 		Tracked t = map.get(id);
-		if (t == null || t.positions.isEmpty() || t.removedStamp >= 0 || t.sizeStamp >= 0) return null;
+		if (t == null || t.positions.isEmpty() || t.removedStamp >= 0 || t.sizeStamp >= 0 || t.crystalHit) return null;
 		prune(t);
 		if (t.positions.size() != 1) return null;
 		Pos p = t.positions.get(0);

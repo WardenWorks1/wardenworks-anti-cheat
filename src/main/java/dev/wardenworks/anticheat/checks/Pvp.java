@@ -15,6 +15,7 @@ import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 //#if MC >= 1.21.11
@@ -36,6 +37,8 @@ import org.jetbrains.annotations.Nullable;
  * One target a tick: the client picks what it looks at once at the start of each tick (GameRenderer.pick in
  * Minecraft.tick), and every hit and right click in that tick goes to that one pick. So in one tick it never clicks
  * two different blocks, a block and an entity, or two different entities (a hit and a click on the same one is fine).
+ * One way around that is legit: Crystal Optimizer and the like take a crystal away the moment they hit it and look
+ * again, so the next click in that tick can be on whatever is right behind the crystal.
  * Auto crystal (break and place at once), anchor macros (place and charge at once) and multi place mods do.
  * <p>
  * Hit before spawn: the client only hits entities it has. Every entity has a ping sent right before its spawn, and the
@@ -55,11 +58,10 @@ public final class Pvp {
 	}
 
 	private final AcPlayer ac;
-	/** This tick: the first entity hit or clicked (a dragon's part counts as the dragon), and what it was. */
+	/** This tick: the first entity hit or clicked (a dragon's part counts as the dragon). */
 	private int entity = -1;
-	private boolean entityCrystal;
 	private String entityName = "";
-	/** This tick: the box of that first entity when it was an end crystal. */
+	/** This tick: the box of that first entity when it was an end crystal and got hit. */
 	private @Nullable AABB crystalBox;
 	/** This tick: the first block clicked. */
 	private @Nullable BlockHitResult block;
@@ -103,8 +105,7 @@ public final class Pvp {
 		}
 		ServerPlayer pl = ac.player();
 		if (p instanceof ServerboundInteractPacket || Combat.isAttack(p)) {
-			Entity e = level().getEntityOrPart(Combat.targetId(p));
-			acted(Combat.isAttack(p) ? "a hit" : "an entity click", e instanceof EndCrystal ? "Auto Crystal" : null);
+			acted(Combat.isAttack(p) ? "a hit" : "an entity click", ac.entities.crystalBox(Combat.targetId(p)) != null ? "Auto Crystal" : null);
 		} else if (p instanceof ServerboundUseItemOnPacket u) {
 			acted("a block click", kind(pl.getItemInHand(u.getHand()), u.getHitResult().getBlockPos()));
 		} else if (p instanceof ServerboundUseItemPacket u) {
@@ -159,16 +160,18 @@ public final class Pvp {
 		int id = Combat.targetId(p);
 		Entity target = level().getEntityOrPart(id);
 		int tracked = target instanceof EnderDragonPart part ? part.parentMob.getId() : id;
-		boolean crystal = target instanceof EndCrystal;
-		String name = target == null ? "entity " + id : Combat.name(target);
+		// one the server just took away still counts: the client may not know yet
+		AABB crystal = ac.entities.crystalBox(id);
+		if (crystal == null && target instanceof EndCrystal) crystal = target.getBoundingBox();
+		String name = target != null ? Combat.name(target) : crystal != null ? "End Crystal" : "entity " + id;
 		boolean drop = false;
 		// Hits after a click (on a block or another entity) are Combat's (hits come before uses), and so are two hits.
 		if (!attack) {
 			String bad = null;
 			if (block != null) bad = "clicked " + name + " right after clicking a block in the same tick";
-			else if (entity != -1 && entity != tracked) bad = "clicked " + name + " right after " + entityName + " in the same tick";
+			else if (entity != -1 && entity != tracked && !behindCrystal(target)) bad = "clicked " + name + " right after " + entityName + " in the same tick";
 			if (bad != null) {
-				String kind = crystal || entityCrystal ? "Auto Crystal" : blockAnchor ? "Anchor Macro" : "Multitask";
+				String kind = crystal != null || crystalBox != null ? "Auto Crystal" : blockAnchor ? "Anchor Macro" : "Multitask";
 				if (ac.flag(Check.ORDER, kind, 1, bad + ", but a tick only ever aims at one thing")) {
 					lock();
 					drop = true;
@@ -177,16 +180,17 @@ public final class Pvp {
 		}
 		if (entity == -1) {
 			entity = tracked;
-			entityCrystal = crystal;
 			entityName = name;
-			crystalBox = crystal ? target.getBoundingBox() : null;
+			// only a hit takes it away on the client
+			crystalBox = attack ? crystal : null;
 		}
+		if (attack && crystal != null) ac.entities.crystalHit(id);
 
 		// The client didn't have it yet. Unknown ones are left to vanilla (it ignores them; plugins' fake NPCs use those).
 		int q = target == null ? -1 : ac.entities.spawnPing(tracked);
 		if (q >= 0 && !ac.lag.has(q)) {
 			if (suspects.size() < 8 && suspects.stream().noneMatch(s -> s.ping == q)) {
-				suspects.add(new Suspect(q, crystal, (attack ? "hit " : "clicked ") + name + " before the client could have it (it hadn't answered the ping sent right before it)"));
+				suspects.add(new Suspect(q, crystal != null, (attack ? "hit " : "clicked ") + name + " before the client could have it (it hadn't answered the ping sent right before it)"));
 			}
 			drop |= acts(Check.GHOST);
 		}
@@ -221,7 +225,7 @@ public final class Pvp {
 			// right away: the click lands on the block the crystal was in front of. Fine, as long as it's right behind it.
 		} else if (entity != -1) {
 			bad = "clicked a block right after " + entityName + " in the same tick";
-			if (kind == null) kind = entityCrystal ? "Auto Crystal" : "Multitask";
+			if (kind == null) kind = crystalBox != null ? "Auto Crystal" : "Multitask";
 		} else if (block != null && !same(block, hit)) {
 			bad = "clicked two different blocks in one tick (" + block.getBlockPos().toShortString() + ", " + hit.getBlockPos().toShortString() + ")";
 			if (kind == null) kind = blockAnchor ? "Anchor Macro" : "Multi Place";
@@ -238,12 +242,35 @@ public final class Pvp {
 		return false;
 	}
 
-	/** This tick's first entity was an end crystal and the line from the eye to the clicked spot goes through it. */
+	/** This tick's first hit was on an end crystal, and the line from the eye to the clicked spot goes through it. */
 	private boolean behindCrystal(BlockHitResult hit) {
-		if (!entityCrystal || crystalBox == null) return false;
+		if (crystalBox == null) return false;
 		AABB box = crystalBox.inflate(0.1);
-		Vec3 eye = ac.player().getEyePosition(), to = hit.getLocation();
-		return box.contains(eye) || box.contains(to) || box.clip(eye, to).isPresent();
+		return behind(box, hit.getLocation(), ac.combat.eyes(ac.player()));
+	}
+
+	/**
+	 * The same for an entity: some part of it is right behind the crystal this tick's first hit took away (a fast
+	 * clicker hits the crystal and the player behind it in one tick). The look still has to go through both.
+	 */
+	boolean behindCrystal(@Nullable Entity e) {
+		if (crystalBox == null || e == null) return false;
+		AABB box = crystalBox.inflate(0.1), b = ac.entities.possibleBox(e.getId(), e.getBbWidth(), e.getBbHeight());
+		if (b == null) b = e.getBoundingBox();
+		if (b.intersects(box)) return true;
+		Vec3[] eyes = ac.combat.eyes(ac.player());
+		for (int i = 0; i <= 4; i++)
+			for (int j = 0; j <= 4; j++)
+				for (int k = 0; k <= 4; k++) {
+					if (behind(box, new Vec3(Mth.lerp(i / 4.0, b.minX, b.maxX), Mth.lerp(j / 4.0, b.minY, b.maxY), Mth.lerp(k / 4.0, b.minZ, b.maxZ)), eyes)) return true;
+				}
+		return false;
+	}
+
+	private static boolean behind(AABB box, Vec3 to, Vec3[] eyes) {
+		if (box.contains(to)) return true;
+		for (Vec3 eye : eyes) if (box.contains(eye) || box.clip(eye, to).isPresent()) return true;
+		return false;
 	}
 
 	/** Same spot the client's one pick per tick gives (the packet keeps the spot as floats). */
@@ -282,7 +309,6 @@ public final class Pvp {
 
 	public void tickEnd() {
 		entity = -1;
-		entityCrystal = false;
 		entityName = "";
 		crystalBox = null;
 		block = null;

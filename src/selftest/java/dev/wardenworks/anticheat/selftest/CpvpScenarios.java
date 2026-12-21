@@ -13,6 +13,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
@@ -100,8 +101,81 @@ final class CpvpScenarios {
 		r.check(() -> b.attacksSent < 4 ? "only got to break " + b.attacksSent + " crystals" : null);
 	}
 
+	/**
+	 * Crystal Optimizer: hits the crystal, which is gone on its own screen right then, looks again and places the next
+	 * one on the obsidian under it, all in one tick. With a pig behind it, it sometimes hits that instead (a double
+	 * click).
+	 */
+	static void optimizer(Run r, int ping, int jitter, boolean sneak, boolean offhand) {
+		arena(r);
+		Bot b = r.bot("", 0.5, 0, 0.5, 0, ping, jitter);
+		tough(b);
+		b.player.setItemSlot(offhand ? EquipmentSlot.OFFHAND : EquipmentSlot.MAINHAND, new ItemStack(Items.END_CRYSTAL, 64));
+		var pig = r.target(EntityType.PIG, 0.5, 0, 3.6);
+		pig.getAttribute(Attributes.EXPLOSION_KNOCKBACK_RESISTANCE).setBaseValue(1.0);
+		BlockPos base = r.at(0, -1, 2);
+		int[] both = {0, 0};
+		b.script = (bb, t) -> {
+			if (sneak) bb.press(false, false, false, false, false, t % 30 < 15, false);
+			if (t < 20) return;
+			EndCrystal c = crystalAt(r, base);
+			Vec3 top = r.v(0.5, 0, 2.5);
+			if (c != null && bb.seenAt(c) != null) {
+				boolean second = ++both[0] % 4 == 0;
+				bb.lookAt(second ? r.v(0.5, 0.5, 3.6) : top);
+				bb.attack(c);
+				if (second) {
+					bb.attack(pig);
+					both[1]++;
+				} else place(bb, base, top, offhand);
+			} else if (c == null && t % 5 == 0) {
+				bb.lookAt(top);
+				place(bb, base, top, offhand);
+			}
+		};
+		r.check(() -> both[0] < 8 ? "only got to break " + both[0] + " crystals" : null);
+	}
+
+	private static void place(Bot b, BlockPos base, Vec3 top, boolean offhand) {
+		if (offhand) useOff(b, base, Direction.UP, top);
+		else b.useOn(base, Direction.UP, top);
+	}
+
 	static void add(List<Scenario> l) {
 		// ---------------------------------------------------------------- legit
+		l.add(new Scenario("optimizer", 240, r -> optimizer(r, 60, 15, false, false)));
+		l.add(new Scenario("optimizer_lag", 240, r -> optimizer(r, 250, 60, true, true)));
+		l.add(new Scenario("optimizer_gone", 260, r -> {
+			// two players on one crystal: the other one blows it up first, so this one's hit is for a crystal the server
+			// already took away, and the click behind it comes in the same tick
+			arena(r);
+			BlockPos base = r.at(0, -1, 2);
+			Vec3 top = r.v(0.5, 0, 2.5);
+			Bot b = r.bot("", 0.5, 0, 0.5, 0, 200, 40);
+			tough(b);
+			b.player.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.END_CRYSTAL, 64));
+			EndCrystal[] c = {null};
+			int[] gone = {0};
+			b.script = (bb, t) -> {
+				if (t < 20) return;
+				int k = t % 20;
+				if (k == 0) {
+					c[0] = new EndCrystal(r.level, top.x, top.y, top.z);
+					c[0].setShowBottom(false);
+					r.level.addFreshEntity(c[0]);
+				}
+				if (c[0] == null) return;
+				if (k == 11) c[0].discard();
+				if (k == 12 && bb.seenAt(c[0]) != null) {
+					bb.lookAt(top);
+					bb.attack(c[0]);
+					bb.useOn(base, Direction.UP, top);
+					gone[0]++;
+				}
+				if (k == 18) for (EndCrystal e : r.level.getEntitiesOfClass(EndCrystal.class, new AABB(r.o).inflate(4))) e.discard();
+			};
+			r.check(() -> gone[0] < 4 ? "the crystal was only gone early " + gone[0] + " times" : null);
+		}));
 		l.add(new Scenario("cpvp", 240, r -> crystalPvp(r, 120, 30)));
 		l.add(new Scenario("cpvp_lag", 240, r -> crystalPvp(r, 300, 80)));
 		l.add(new Scenario("totem_inv", 200, r -> {
@@ -161,11 +235,10 @@ final class CpvpScenarios {
 
 		// ---------------------------------------------------------------- cheats
 		l.add(new Scenario("x_autocrystal", 100, r -> {
-			// breaks the crystal and places the next one in the same tick
+			// breaks a crystal and places the next one beside it in the same tick: nothing a single look can do
 			arena(r);
-			BlockPos base = r.at(0, -1, 2);
-			Vec3 top = r.v(0.5, 0, 2.5);
-			EndCrystal first = new EndCrystal(r.level, top.x, top.y, top.z);
+			BlockPos base = r.at(1, -1, 2), other = r.at(-2, -1, 2);
+			EndCrystal first = new EndCrystal(r.level, base.getX() + 0.5, base.getY() + 1, base.getZ() + 0.5);
 			first.setShowBottom(false);
 			r.level.addFreshEntity(first);
 			Bot b = r.bot("", 0.5, 0, 0.5, 0, 60, 15);
@@ -175,10 +248,12 @@ final class CpvpScenarios {
 			b.script = (bb, t) -> {
 				if (t < 10 || t % 10 != 0) return;
 				EndCrystal c = crystalAt(r, base);
-				// the look to the obsidian goes through the crystal on it
-				bb.lookAt(top);
-				if (c != null && bb.seenAt(c) != null) bb.attack(c);
-				bb.useOn(base, Direction.UP, top);
+				if (c == null) c = crystalAt(r, other);
+				if (c == null || bb.seenAt(c) == null) return;
+				BlockPos next = c.blockPosition().below().equals(base) ? other : base;
+				bb.lookAt(c);
+				bb.attack(c);
+				bb.useOn(next, Direction.UP, Vec3.atBottomCenterOf(next.above()));
 			};
 			r.check(() -> crystals(r) > 0 ? "a crystal got placed in the same tick as the hit" : null);
 		}));

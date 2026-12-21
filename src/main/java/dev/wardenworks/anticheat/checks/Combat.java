@@ -135,7 +135,7 @@ public final class Combat {
 		if (ac.group.swingOwed && !ac.mightBeSpectator()) drop = cancel(Check.SWING, "No Swing", 1, "hit again without swinging");
 		ac.group.swingOwed = true;
 
-		if (ac.group.attackTarget != -1 && ac.group.attackTarget != id) {
+		if (ac.group.attackTarget != -1 && ac.group.attackTarget != id && !ac.pvp.behindCrystal(dev.wardenworks.anticheat.platform.V.level(player).getEntityOrPart(id))) {
 			int first = ac.group.attackTarget;
 			drop |= cancel(Check.MULTI, "Multi Aura", 1, "hit two targets in one tick (" + first + ", " + id + ")");
 		}
@@ -255,7 +255,7 @@ public final class Combat {
 	 * Where it may hit from: the server's spot, and the spot the client last sent when that's somewhere else (after a
 	 * teleport Spigot and Paper drop one move without saying so, and the server has the player a tick behind).
 	 */
-	private Vec3[] eyes(ServerPlayer p) {
+	Vec3[] eyes(ServerPlayer p) {
 		double x = p.getX(), y = p.getY(), z = p.getZ();
 		double a = p.getEyeHeight(Pose.STANDING), b = p.getEyeHeight(Pose.CROUCHING), c = p.getEyeHeight(), d = lastEye == 0 ? c : lastEye;
 		Vec3 own = ac.movement.lastSpot();
