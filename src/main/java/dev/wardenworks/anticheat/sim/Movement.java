@@ -1219,6 +1219,10 @@ public final class Movement {
 		// pushed onto a slab or a stair: a step up, but only onto something it stands on
 		if (up > 0 && d.y > 0 && d.y <= 0.6 + allow - allowSide && sim != null
 				&& !sim.level().noCollision(sim, sim.getBoundingBox().move(d.x, d.y - 0.05, d.z))) up = 0;
+		// the other way round: pushed up onto one here but not on the client (it sees the mobs a bit off, so it got
+		// pushed a hair less and didn't reach it). Staying down where it stands is fine. Flagged No Push "-0.500 up".
+		if (up > 0 && d.y < 0 && -d.y <= 0.6 + allow - allowSide && sim != null && pred.y > before.y + 1e-3 && at.y >= before.y - 1e-3
+				&& !sim.level().noCollision(sim, sim.getBoundingBox().move(d.x, d.y - 0.05, d.z))) up = 0;
 		if (side == 0 && up == 0) return Math.min(0, off - allow);
 		return Math.sqrt(side * side + up * up);
 	}
