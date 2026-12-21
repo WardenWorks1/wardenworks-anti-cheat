@@ -505,6 +505,8 @@ public final class SimPlayer extends Player {
 
 	/** How far the last tick's move wanted to go, before walls and edges cut it short. */
 	Vec3 wanted = Vec3.ZERO;
+	/** The last tick's move was a swim, in water or lava. Falling into it from above isn't, that tick still moves like in air. */
+	boolean swam;
 
 	/** What standing on the block under this spot leaves of the sideways speed each tick. */
 	double groundFriction(Vec3 at) {
@@ -518,7 +520,10 @@ public final class SimPlayer extends Player {
 			delta = hacks.move.apply(this, delta);
 			if (same) setDeltaMovement(delta);
 		}
-		if (type == net.minecraft.world.entity.MoverType.SELF) wanted = stuckSpeedMultiplier.lengthSqr() > 1.0E-7 ? delta.multiply(stuckSpeedMultiplier) : delta;
+		if (type == net.minecraft.world.entity.MoverType.SELF) {
+			wanted = stuckSpeedMultiplier.lengthSqr() > 1.0E-7 ? delta.multiply(stuckSpeedMultiplier) : delta;
+			swam = isInWater() || isInLava();
+		}
 		super.move(type, delta);
 	}
 
@@ -727,6 +732,7 @@ public final class SimPlayer extends Player {
 		double x, y, z, xo, yo, zo, xOld, yOld, zOld, fallDistance;
 		float yRot, xRot, yRotO, xRotO, speed, xxa, yya, zza, flyingSpeed, walkingSpeed;
 		Vec3 delta = Vec3.ZERO, stuck = Vec3.ZERO, wanted = Vec3.ZERO;
+		boolean swam;
 		boolean onGround, hc, vc, vcBelow, minorHc, wasTouchingWater, wasEyeInWater, firstTick, inPowderSnow, wasInPowderSnow, wasUnderwater,
 				noPhysics, jumping, crouching, usingItem, flying, mayfly, instabuild, invulnerable, onGroundNoBlocks;
 		//#if MC >= 26.1
@@ -868,6 +874,7 @@ public final class SimPlayer extends Player {
 		s.inBlockState = dev.wardenworks.anticheat.platform.Priv.inBlockState(this);
 		s.stuck = stuckSpeedMultiplier;
 		s.wanted = wanted;
+		s.swam = swam;
 		s.support = mainSupportingBlockPos;
 		s.fallDistance = fallDistance;
 		s.speed = getSpeed();
@@ -945,6 +952,7 @@ public final class SimPlayer extends Player {
 		dev.wardenworks.anticheat.platform.Priv.setInBlockState(this, s.inBlockState);
 		stuckSpeedMultiplier = s.stuck;
 		wanted = s.wanted;
+		swam = s.swam;
 		mainSupportingBlockPos = s.support;
 		//#if MC >= 1.21.5
 		fallDistance = s.fallDistance;

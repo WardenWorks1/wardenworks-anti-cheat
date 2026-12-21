@@ -1283,14 +1283,17 @@ public final class Movement {
 	 * a real wall, and from there it's vanilla's own climb.
 	 */
 	private void fluidBump(SimPlayer s, Vec3 before) {
-		if (s.horizontalCollision == saysWall || !s.isInWater() && !s.isInLava() || s.getAbilities().flying || s.isFallFlying()) return;
+		if (s.horizontalCollision == saysWall || !s.swam || s.getAbilities().flying || s.isFallFlying()) return;
 		Vec3 v = s.getDeltaMovement();
 		AABB box = s.getBoundingBox();
 		if (saysWall) {
 			AABB side = new AABB(box.minX - 0.02, box.minY + 0.01, box.minZ - 0.02, box.maxX + 0.02, box.maxY - 0.01, box.maxZ + 0.02);
 			if (s.level().noCollision(s, side)) return;
-			AABB up = box.move(v.x, v.y + 0.6F - s.getY() + before.y, v.z);
-			if (s.level().noCollision(s, up) && !s.level().containsAnyLiquid(up)) s.setDeltaMovement(v.x, 0.3F, v.z);
+			// the wall stopped it dead that way on the client, so that speed doesn't count for the room above
+			double x = v.x != 0 && !s.level().noCollision(s, box.deflate(0.01).move(Math.signum(v.x) * 0.03, 0, 0)) ? 0 : v.x;
+			double z = v.z != 0 && !s.level().noCollision(s, box.deflate(0.01).move(0, 0, Math.signum(v.z) * 0.03)) ? 0 : v.z;
+			AABB up = box.move(x, v.y + 0.6F - s.getY() + before.y, z);
+			if (s.level().noCollision(s, up) && !s.level().containsAnyLiquid(up)) s.setDeltaMovement(x, 0.3F, z);
 		} else if (v.y == 0.3F && s.isInWater()) {
 			double y = s.verticalCollision ? 0 : s.wanted.y * 0.8F;
 			s.setDeltaMovement(s.getFluidFallingAdjustedMovement(s.gravity(), s.wanted.y <= 0, new Vec3(v.x, y, v.z)));
