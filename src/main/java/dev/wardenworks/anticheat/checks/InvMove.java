@@ -89,7 +89,14 @@ public final class InvMove {
 			pl.containerMenu.sendAllDataToRemote();
 			return true;
 		}
+		// A menu the server opens shows up between ticks, and a click can come in the very next frame, before the tick
+		// that sends the "keys let go" packet. Only flagged once the client had every screen change and ticked after
+		// it; before that a click with keys held is just undone (a real player clicks again a tick later).
 		if (!walking()) return false;
+		if (settledTicks < 1) {
+			pl.containerMenu.sendAllDataToRemote();
+			return true;
+		}
 		if (checkedTick != ac.clientTicks) {
 			checkedTick = ac.clientTicks;
 			dropping = ac.flag(Check.INVMOVE, "Inventory Move", 1, "clicked in an inventory while walking" + (streak > 0 ? " (" + (streak + 1) + " ticks)" : ""));
@@ -218,14 +225,18 @@ public final class InvMove {
 		else ac.player().containerMenu.sendAllDataToRemote();
 	}
 
+	/** Client ticks since the client had every screen change we sent. */
+	private int settledTicks;
+
 	public void tickEnd() {
 		chunkOk = hasChunk();
+		settledTicks = ac.screensSettled() ? settledTicks + 1 : 0;
 		if (ac.group.clicked && walking()) streak++;
 		else streak = 0;
 		// The screen lets go of every key when it opens; the "let go" packet can take one more tick.
 		if (ac.menuOpen()) {
 			menuTicks++;
-			if (menuTicks >= 3 && walking() && ac.flag(Check.INVMOVE, "Inventory Move", 1, "walked with a menu open")) ac.player().closeContainer();
+			if (menuTicks >= 3 && settledTicks >= 3 && walking() && ac.flag(Check.INVMOVE, "Inventory Move", 1, "walked with a menu open")) ac.player().closeContainer();
 		} else {
 			menuTicks = 0;
 		}

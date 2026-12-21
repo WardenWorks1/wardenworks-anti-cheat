@@ -56,7 +56,7 @@ public final class Movement {
 	/** The vanilla client doesn't send a position until it moved this far. */
 	static final double UNSENT = 2.0E-4;
 	/** Blocks of movement past what's possible before a setback. */
-	static final double SETBACK_AT = 0.03;
+	static final double SETBACK_AT = 0.045;
 	/** Caught again within this many client ticks: back to the same spot as last time, not just one tick back. */
 	static final int REPEAT_TICKS = 60;
 	/** How old and how far a saved spot can be and still be used for a setback. */
@@ -64,6 +64,8 @@ public final class Movement {
 	static final double SAFE_DIST = 10;
 	/** Advantage forgiven per tick, so tiny leftovers never add up. */
 	static final double DECAY = 0.002;
+	/** How far past the allowance one tick may go without adding up (a cheat worth having goes way past it). */
+	static final double TICK_SLACK = 0.004;
 	static final int MAX_GUESSES = 48;
 	/** Other states we keep when we can't tell yet which packets the client had (they all matched it exactly). */
 	static final int MAX_ALTS = 3;
@@ -1086,7 +1088,8 @@ public final class Movement {
 			if (testNotes && (excess > 0 || allowNotes.size() < 8)) allowNotes.add(String.format(java.util.Locale.ROOT, "t%d off %.4f allow %.2f (side only %.2f) warm %d%s%s", ac.clientTicks, bestOff, allow, allowSide, warmup, excess > 0 ? " OVER" : "", excess > 0 ? ", " + lastGuess.text() : ""));
 			if (allowNotes.size() > 40) allowNotes.remove(8);
 			if (excess > 0) {
-				advantage += excess;
+				// a hair each tick doesn't add up: tiny misses from things we don't model added up to small Speed and Fast Fall flags
+				advantage += Math.max(0, excess - TICK_SLACK);
 				excessTicks++;
 				maxExcess = Math.max(maxExcess, excess);
 			}
