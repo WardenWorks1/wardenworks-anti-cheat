@@ -370,24 +370,87 @@ public final class ClientWorld {
 		long now = dev.wardenworks.anticheat.core.AntiCheat.serverTicks;
 		if (espNearTick != now) {
 			espNearTick = now;
+			espPrev.clear();
+			espPrev.putAll(espNear);
 			espSnapshot();
+			espDiff(now);
 		}
-		if (espNear.isEmpty()) return false;
+		if (espNear.isEmpty() && espGone.isEmpty()) return false;
 		int x0 = (int) Math.floor(box.minX), y0 = (int) Math.floor(box.minY), z0 = (int) Math.floor(box.minZ);
 		int x1 = (int) Math.floor(box.maxX), y1 = (int) Math.floor(box.maxY), z1 = (int) Math.floor(box.maxZ);
 		if ((long) (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 4096) return false;
 		for (int x = x0; x <= x1; x++)
 			for (int z = z0; z <= z1; z++) {
-				long[][] c = espNear.get(espChunk(x >> 4, z >> 4));
-				if (c == null) continue;
+				long key = espChunk(x >> 4, z >> 4);
+				long[][] c = espNear.get(key), g = espGoneUntil.get(key) >= now ? espGone.get(key) : null;
+				if (c == null && g == null) continue;
 				for (int y = y0; y <= y1; y++) {
-					int s = (y >> 4) - espMinSection;
-					if (s < 0 || s >= c.length || c[s] == null) continue;
-					int i = espIndex(x, y, z);
-					if ((c[s][i >>> 6] & 1L << i) != 0) return true;
+					int s = (y >> 4) - espMinSection, i = espIndex(x, y, z);
+					if (espHas(c, s, i) || espHas(g, s, i)) return true;
 				}
 			}
 		return false;
+	}
+
+	private static boolean espHas(long[][] c, int s, int i) {
+		return c != null && s >= 0 && s < c.length && c[s] != null && (c[s][i >>> 6] & 1L << i) != 0;
+	}
+
+	/** Last tick's fake fill, to see what Anti-ESP showed for real since. */
+	private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<long[][]> espPrev = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+	/**
+	 * Fake blocks Anti-ESP showed for real lately, per chunk and section. The client keeps the stone until the real
+	 * block gets there (its ping, plus a tick Anti-ESP holds packets), and stands on it and bumps into it till then:
+	 * landing in a cave as it opened up flagged Glide, No Fall and Movement. Kept until espGoneUntil (server ticks).
+	 */
+	private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<long[][]> espGone = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+	private final it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap espGoneUntil = new it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap();
+
+	private void espDiff(long now) {
+		if (!espGoneUntil.isEmpty()) {
+			var it = espGoneUntil.long2LongEntrySet().iterator();
+			while (it.hasNext()) {
+				var e = it.next();
+				if (e.getLongValue() < now) {
+					espGone.remove(e.getLongKey());
+					it.remove();
+				}
+			}
+		}
+		if (espPrev.isEmpty()) return;
+		ServerPlayer p = ac.player();
+		if (p == null) return;
+		int cx = net.minecraft.util.Mth.floor(p.getX()) >> 4, cz = net.minecraft.util.Mth.floor(p.getZ()) >> 4;
+		int rtt = ac.lag.pingMs();
+		long until = now + 4 + (long) Math.ceil((rtt < 0 ? 300 : rtt) * 1.5 / 50.0);
+		for (var e : espPrev.long2ObjectEntrySet()) {
+			long k = e.getLongKey();
+			// a chunk that just left the area we look at wasn't shown, the player only moved
+			if (Math.abs((int) k - cx) > 1 || Math.abs((int) (k >>> 32) - cz) > 1) continue;
+			long[][] was = e.getValue(), is = espNear.get(k), g = null;
+			for (int s = 0; s < was.length; s++) {
+				long[] a = was[s];
+				if (a == null) continue;
+				long[] b = is != null && s < is.length ? is[s] : null;
+				for (int j = 0; j < a.length; j++) {
+					long gone = a[j] & ~(b != null && j < b.length ? b[j] : 0L);
+					if (gone == 0) continue;
+					if (g == null) {
+						g = espGone.get(k);
+						if (g == null || g.length < was.length) {
+							long[][] n = new long[was.length][];
+							if (g != null) System.arraycopy(g, 0, n, 0, g.length);
+							g = n;
+							espGone.put(k, g);
+						}
+					}
+					if (g[s] == null) g[s] = new long[a.length];
+					else if (g[s].length < a.length) g[s] = java.util.Arrays.copyOf(g[s], a.length);
+					g[s][j] |= gone;
+				}
+			}
+			if (g != null) espGoneUntil.put(k, until);
+		}
 	}
 
 	private void espSnapshot() {

@@ -472,6 +472,7 @@ public final class Movement {
 	}
 
 	public void velocitySent(Vec3 v, boolean explosion) {
+		pushSentTick = ac.clientTicks;
 		// a riptide throw can't go faster than it was going, plus any push like this one
 		ripKnock += v.length();
 		add(true, s -> {
@@ -1220,6 +1221,10 @@ public final class Movement {
 	}
 	/** How much less far than we think the client may walk each tick, on the ground with nothing pushing it. */
 	private static final double WALK_SHORT_SLACK = 0.04;
+	/** The same with no knockback for 2 seconds: going slower than that gets a cheat nothing. */
+	private static final double WALK_SHORT_SLACK_CALM = 0.1;
+	/** Client tick we last sent it knockback or an explosion push. */
+	private long pushSentTick = -1000;
 
 	private double excess(@Nullable Vec3 claimed, Vec3 pred, Vec3 before, double off, double allow) {
 		// no position in the packet: it says it stayed where it was last
@@ -1244,7 +1249,7 @@ public final class Movement {
 			if (len > 1e-4) {
 				double ux = px / len, uz = pz / len, behind = -(d.x * ux + d.z * uz);
 				if (behind > 0 && !atEdge(sim, at, pred)) {
-					double cut = Math.min(behind, WALK_SHORT_SLACK);
+					double cut = Math.min(behind, ac.clientTicks - pushSentTick <= 40 ? WALK_SHORT_SLACK : WALK_SHORT_SLACK_CALM);
 					d = new Vec3(d.x + ux * cut, d.y, d.z + uz * cut);
 					off = d.length();
 				}

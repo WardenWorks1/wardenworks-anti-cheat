@@ -181,6 +181,8 @@ public final class InvMove {
 	/** We sent something that turns the player on the client (look at, riding, a teleport of its own entity). */
 	private int turnStamp = -1;
 	private long turnWaitUntil;
+	/** No turn counts until this client tick (just rode something or got teleported). */
+	private long quietUntil;
 	/** Clicks are refused until this client tick. */
 	private long lockUntil;
 
@@ -206,7 +208,7 @@ public final class InvMove {
 	public void moved(net.minecraft.network.protocol.game.ServerboundMovePlayerPacket p, boolean echo) {
 		if (!p.hasRotation()) return;
 		float y = p.getYRot(0), x = p.getXRot(0);
-		boolean turned = rotationKnown && (Math.abs(y - yaw) > 1e-4 || Math.abs(x - pitch) > 1e-4);
+		boolean turned = rotationKnown && (Math.abs(y - yaw) > 0.01 || Math.abs(x - pitch) > 0.01);
 		yaw = y;
 		pitch = x;
 		rotationKnown = true;
@@ -215,7 +217,9 @@ public final class InvMove {
 			turnStamp = -1;
 			turnWaitUntil = ac.clientTicks + 2;
 		}
-		if (!turned || echo || !open || !openSafe || openSeq != ac.screenSeq() || ac.mightBeSpectator()) return;
+		// riding turns the player (a boat keeps turning a moment after the keys let go), and a teleport can too
+		if (echo || ac.player().isPassenger() || ac.movement.riding()) quietUntil = ac.clientTicks + (echo ? 3 : 20);
+		if (!turned || echo || !open || !openSafe || openSeq != ac.screenSeq() || ac.mightBeSpectator() || ac.clientTicks <= quietUntil) return;
 		// the server turns the player in these, and a vehicle can turn its rider
 		if (turnStamp >= 0 || ac.clientTicks <= turnWaitUntil || ac.awaitingTeleport() || ac.rotationEchoes > 0 || ac.player().isPassenger() || ac.movement.riding()
 				|| !ac.clientLoaded) return;
