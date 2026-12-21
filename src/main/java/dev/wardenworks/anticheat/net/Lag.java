@@ -22,8 +22,6 @@ public final class Lag {
 	private int sent, confirmed;
 	private final ArrayDeque<long[]> pending = new ArrayDeque<>();
 	private boolean dirty;
-	/** A late stamp was handed out: ping at the end of the next tick too (see {@link #stampLate()}). */
-	private boolean pingNextTick;
 	private long lastPingNanos;
 	/** Smoothed round trip time in ms, from our own pings. */
 	private double rttMs = -1;
@@ -45,15 +43,13 @@ public final class Lag {
 		return Math.max(sent, h.pingsOut());
 	}
 
-	/**
-	 * Stamp for a packet another plugin holds back until its next tick (Anti-ESP does that with block and chunk
-	 * packets). It goes out after the ping at the end of this tick, so only the ping after that one counts, and that
-	 * one gets sent at the end of the next tick.
-	 */
-	public int stampLate() {
-		int s = stamp();
-		pingNextTick = true;
-		return s + 1;
+	/** End-of-tick pings sent, and the ones that really went out by now. */
+	private int tickPings, tickPingsOut;
+
+	/** Makes sure this tick ends with a ping. Returns which one that is (see ClientWorld.tickPing). */
+	public int wantTickPing() {
+		dirty = true;
+		return tickPings + 1;
 	}
 
 	/** Has the client surely got the change with this stamp? */
@@ -85,6 +81,7 @@ public final class Lag {
 		long now = System.nanoTime();
 		dirty = false;
 		lastPingNanos = now;
+		tickPings++;
 		if (ac.handler != null) {
 			// numbered when it goes out (see NetHandler), so the numbers follow the real order on the wire
 			ac.conn.send(new ClientboundPingPacket(dev.wardenworks.anticheat.platform.NetHandler.PLACEHOLDER));
@@ -96,17 +93,15 @@ public final class Lag {
 	}
 
 	/** One of our pings went out with this number (read in order on the server thread). */
-	public void pingOut(int index, long nanos) {
+	public void pingOut(int index, long nanos, boolean endOfTick) {
 		pending.add(new long[] {index, nanos});
 		sent = index + 1;
+		if (endOfTick) ac.world.tickPing(index, ++tickPingsOut);
 	}
 
 	/** End of a server tick: ping if something changed, and at least once a second. */
 	public void endServerTick() {
-		boolean again = pingNextTick;
-		pingNextTick = false;
 		if (dirty || System.nanoTime() - lastPingNanos > 1_000_000_000L) pingNow();
-		if (again) dirty = true;
 	}
 
 	/**

@@ -62,7 +62,8 @@ public final class NetHandler extends ChannelDuplexHandler {
 	/** Main-thread ping, numbered here when it goes out. */
 	public static final int PLACEHOLDER = Lag.ID_BASE | 0xFFFF;
 
-	private record PingOut(int index, long nanos) {
+	/** A ping of ours that went out; endOfTick for the one at the end of a server tick. */
+	private record PingOut(int index, long nanos, boolean endOfTick) {
 	}
 
 	public final Connection conn;
@@ -218,7 +219,7 @@ public final class NetHandler extends ChannelDuplexHandler {
 	/** Network thread: a packet going to the client. Returns what really goes out, in order. */
 	public Packet<?>[] toClient(Packet<?> packet) {
 		if (packet instanceof ClientboundPingPacket ping && ping.getId() == PLACEHOLDER) {
-			return new Packet<?>[] {new ClientboundPingPacket(nextPing())};
+			return new Packet<?>[] {new ClientboundPingPacket(nextPing(true))};
 		}
 		// An end crystal gets a ping right before and right after it. The one before tells a hit on it that came before
 		// the client could have it (ID predict); the one after usually gets read with it, so a cheat that breaks it the
@@ -226,9 +227,9 @@ public final class NetHandler extends ChannelDuplexHandler {
 		// totems that swap the moment it pops.
 		boolean crystal = spawnsCrystal(packet);
 		// a ping right before a push, so we know the client can't have the push before that pong
-		Packet<?> before = crystal || pushesSelf(packet) ? new ClientboundPingPacket(nextPing()) : null;
+		Packet<?> before = crystal || pushesSelf(packet) ? new ClientboundPingPacket(nextPing(false)) : null;
 		out.add(packet);
-		Packet<?> after = crystal || popsTotem(packet) ? new ClientboundPingPacket(nextPing()) : null;
+		Packet<?> after = crystal || popsTotem(packet) ? new ClientboundPingPacket(nextPing(false)) : null;
 		if (before == null && after == null) return new Packet<?>[] {packet};
 		if (after == null) return new Packet<?>[] {before, packet};
 		return before == null ? new Packet<?>[] {packet, after} : new Packet<?>[] {before, packet, after};
@@ -241,9 +242,9 @@ public final class NetHandler extends ChannelDuplexHandler {
 		return h;
 	}
 
-	private int nextPing() {
+	private int nextPing(boolean endOfTick) {
 		int index = pingsOut;
-		out.add(new PingOut(index, System.nanoTime()));
+		out.add(new PingOut(index, System.nanoTime(), endOfTick));
 		pingsOut = index + 1;
 		return Lag.ID_BASE | (index & 0xFFFF);
 	}
@@ -322,7 +323,7 @@ public final class NetHandler extends ChannelDuplexHandler {
 			Object o;
 			while ((o = out.poll()) != null) {
 				if (o instanceof PingOut p) {
-					a.lag.pingOut(p.index(), p.nanos());
+					a.lag.pingOut(p.index(), p.nanos(), p.endOfTick());
 				} else {
 					Outgoing.sent(a, (Packet<?>) o);
 				}

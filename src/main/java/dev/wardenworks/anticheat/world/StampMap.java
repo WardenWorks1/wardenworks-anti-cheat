@@ -15,6 +15,12 @@ final class StampMap {
 	private final LongArrayFIFOQueue keys = new LongArrayFIFOQueue();
 	private final IntArrayFIFOQueue stamps = new IntArrayFIFOQueue();
 	private int limit = 4096;
+	/**
+	 * Keys another plugin holds back right now, in order, numbered from heldFirst: the closed ones went out by now and
+	 * wait for the ping after them, the fresh ones were seen this tick.
+	 */
+	private final LongArrayFIFOQueue held = new LongArrayFIFOQueue();
+	private int heldFirst, heldNext, fresh, closed;
 
 	void put(long k, int stamp) {
 		map.put(k, stamp);
@@ -22,6 +28,35 @@ final class StampMap {
 		stamps.enqueue(stamp);
 		// a client that holds its pongs back: keep the line no longer than what's really waiting
 		if (keys.size() > limit) rebuild();
+	}
+
+	/** Sent, but held back by another plugin until its next tick: no stamp until {@link #stampClosed}. */
+	void hold(long k) {
+		map.put(k, heldMark(heldNext++));
+		held.enqueue(k);
+		fresh++;
+	}
+
+	/** What the map has for a held key: never a real stamp, those are 0 and up. */
+	private static int heldMark(int number) {
+		return Integer.MIN_VALUE | number;
+	}
+
+	/** End of a tick, before its ping: what was held in an earlier one went out by now. True if anything was. */
+	boolean close() {
+		closed = held.size() - fresh;
+		fresh = 0;
+		return closed > 0;
+	}
+
+	/** The ping at the end of that tick has this number: the client has the closed ones once it answers. */
+	void stampClosed(int ping) {
+		for (; closed > 0; closed--) {
+			long k = held.dequeueLong();
+			int mark = heldMark(heldFirst++);
+			// sent again or taken out since
+			if (map.containsKey(k) && map.get(k) == mark) put(k, ping);
+		}
 	}
 
 	void remove(long k) {
@@ -44,6 +79,9 @@ final class StampMap {
 		map.clear();
 		keys.clear();
 		stamps.clear();
+		held.clear();
+		heldFirst = heldNext;
+		fresh = closed = 0;
 	}
 
 	/** Takes out every key whose newest send the client surely has now, and hands it to out (if not null). */
@@ -63,7 +101,8 @@ final class StampMap {
 	}
 
 	private void rebuild() {
-		long[] ks = map.keySet().toLongArray();
+		// held ones have no stamp yet and aren't in this line
+		long[] ks = map.keySet().longStream().filter(k -> map.get(k) >= 0).toArray();
 		int[] order = new int[ks.length];
 		for (int i = 0; i < ks.length; i++) order[i] = i;
 		int[] st = new int[ks.length];
