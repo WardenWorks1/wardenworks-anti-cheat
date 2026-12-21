@@ -65,11 +65,23 @@ public final class V {
 	/** Entity.canBeCollidedWith: since 1.21.6 it asks who bumps into it. */
 	public static boolean collides(net.minecraft.world.entity.Entity e, net.minecraft.world.entity.Entity by) {
 		//#if MC >= 1.21.6
+		if (ghastTop(e, by, 0.5)) return true;
 		return e.canBeCollidedWith(by);
 		//#else
 		return e.canBeCollidedWith();
 		//#endif
 	}
+
+	//#if MC >= 1.21.6
+	/**
+	 * A happy ghast is solid for a player above it on the client, always. The server only says so while it holds still
+	 * (HappyGhast.canBeCollidedWith asks which side it's on). room: how far below its top still counts.
+	 */
+	public static boolean ghastTop(net.minecraft.world.entity.Entity e, net.minecraft.world.entity.Entity by, double room) {
+		return e instanceof net.minecraft.world.entity.animal.happyghast.HappyGhast g && by instanceof net.minecraft.world.entity.player.Player && !g.isBaby() && g.isAlive()
+				&& by.getY() >= g.getBoundingBox().maxY - room;
+	}
+	//#endif
 
 	public static int motionId(net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket m) {
 		//#if MC >= 26.1

@@ -79,7 +79,7 @@ public final class Movement {
 	static final double WARM_WAIT_SLACK = 1.0;
 
 	/** A packet that changes how the client moves. push: how hard it pushes, null if it's no push. */
-	private record Event(int seq, int stamp, @Nullable Vec3 push, Consumer<SimPlayer> apply, String what) {
+	private record Event(int seq, int stamp, @Nullable Vec3 push, Consumer<SimPlayer> apply, String what, double room) {
 	}
 
 	private final AcPlayer ac;
@@ -510,6 +510,100 @@ public final class Movement {
 		}, String.format(Locale.ROOT, "%s %.3f %.3f %.3f", explosion ? "push" : "motion", v.x, v.y, v.z));
 	}
 
+	/**
+	 * Pushes the client gives itself when an entity event gets there, with no velocity packet: being pulled by a
+	 * fishing rod (FishingHook.handleEntityEvent) and a ravager's roar (Ravager.applyRoarKnockbackClient). They depend
+	 * on where the client shows the other one, so there's some room.
+	 */
+	public void entityEvent(int id, byte event) {
+		if (event == 31) {
+			if (!ac.entities.hookedIn(id, ac.player().getId())) return;
+			int owner = ac.entities.hookOwner(id);
+			double[] b = owner < 0 ? null : ac.entities.spotNow(owner);
+			if (b == null) return;
+			double x = (b[0] + b[3]) / 2, y = (b[1] + b[4]) / 2, z = (b[2] + b[5]) / 2;
+			// the hook hangs on the player, 0.8 of the way up, where it was a tick or so ago
+			double room = 0.03 + 0.1 * (half(b) + Math.min(4, lastMoveLength) * 2);
+			ServerPlayer p = ac.player();
+			Vec3 about = new Vec3(x - p.getX(), y - p.getY(0.8), z - p.getZ()).scale(0.1);
+			selfPush(about, s -> s.setDeltaMovement(s.getDeltaMovement().add((x - s.getX()) * 0.1, (y - s.getY(0.8)) * 0.1, (z - s.getZ()) * 0.1)), "fishing rod pull", room);
+			return;
+		}
+		//#if MC >= 1.21.6
+		if (event != 69 || !ac.entities.ravager(id)) return;
+		Entity e = ac.player().level().getEntity(id);
+		double[] b = ac.entities.spotNow(id);
+		if (e == null || b == null) return;
+		double x = (b[0] + b[3]) / 2, z = (b[2] + b[5]) / 2, off = half(b) + 0.05, w = e.getBbWidth() / 2 + 4;
+		AABB box = new AABB(x - w, b[1] - 4, z - w, x + w, b[4] + e.getBbHeight() + 4, z + w);
+		Vec3 at = clientLast != null ? clientLast : ac.player().position();
+		AABB me = ac.player().getDimensions(ac.player().getPose()).makeBoundingBox(at);
+		double far = 1 + off + Math.min(4, lastMoveLength) * 3;
+		if (!box.inflate(far).intersects(me)) return;
+		double d = Math.max(0.1, Math.hypot(at.x - x, at.z - z));
+		// 4 blocks a tick from a block away, 1 from four: a small step makes a big difference up close
+		double near = Math.max(0.1, d - off - Math.min(4, lastMoveLength));
+		double room = 0.05 + Math.min(4 / near, 4 / (near * near) * (off + lastMoveLength));
+		// around the edge of its reach the client may or may not be in it
+		if (!box.deflate(Math.min(3, far)).intersects(me)) room = Math.max(room, 4 / d + 0.2);
+		// (right on top of it a real push could be anything up to 40, that much room is a gift for cheats)
+		room = Math.min(room, 4);
+		selfPush(new Vec3((at.x - x) / d * 4 / d, 0.2, (at.z - z) / d * 4 / d), s -> {
+			if (!box.intersects(s.getBoundingBox())) return;
+			double dx = s.getX() - x, dz = s.getZ() - z, f = Math.max(dx * dx + dz * dz, 0.001);
+			s.push(dx / f * 4.0, 0.2, dz / f * 4.0);
+		}, "ravager roar", room);
+		//#endif
+	}
+
+	/** Shulker boxes whose lid is on its way up or down: where, the packet's stamp, the client tick it's done (-1: not there yet). */
+	private final java.util.ArrayList<long[]> lids = new java.util.ArrayList<>();
+	/** A lid goes half a block in 10 ticks. */
+	private static final int LID_TICKS = 13;
+	/** What a lid moves anyone a tick (0.06), or lets them fall when it's lower on one side than the other. */
+	private static final double LID_ROOM = 0.35;
+
+	/**
+	 * A shulker box opens or closes: on the client its lid lifts or shoves whoever is on or next to it, with no packet
+	 * for the push, and it's at another height there than here while it moves.
+	 */
+	public void lidMoving(BlockPos pos) {
+		long at = pos.asLong();
+		lids.removeIf(l -> l[0] == at);
+		if (lids.size() < 64) lids.add(new long[] {at, ac.lag.stamp(), -1});
+	}
+
+	/** The only room this tick is for a lid: that moves the player without giving it any speed. */
+	private boolean lidOnly;
+
+	private boolean lidNear(AABB box) {
+		if (lids.isEmpty()) return false;
+		boolean near = false;
+		for (var it = lids.iterator(); it.hasNext();) {
+			long[] l = it.next();
+			if (l[2] < 0 && ac.lag.has((int) l[1])) l[2] = ac.clientTicks + LID_TICKS;
+			if (l[2] >= 0 && ac.clientTicks > l[2]) {
+				it.remove();
+				continue;
+			}
+			int x = BlockPos.getX(l[0]), y = BlockPos.getY(l[0]), z = BlockPos.getZ(l[0]);
+			// what shoves goes a whole block out, twice as far as the lid looks (ShulkerBoxBlockEntity.moveCollidedEntities)
+			near |= box.intersects(x - 1.15, y - 1.15, z - 1.15, x + 2.15, y + 2.15, z + 2.15);
+		}
+		return near;
+	}
+
+	/** Half the way across a box of {min x, y, z, max x, y, z}. */
+	private static double half(double[] b) {
+		return Math.sqrt(Mth.square(b[3] - b[0]) + Mth.square(b[4] - b[1]) + Mth.square(b[5] - b[2])) / 2;
+	}
+
+	private void selfPush(Vec3 v, Consumer<SimPlayer> apply, String what, double room) {
+		pushSentTick = ac.clientTicks;
+		ripKnock += v.length() + room;
+		add(v, apply, what, room);
+	}
+
 	public void abilitiesSent(ClientboundPlayerAbilitiesPacket a) {
 		add(null, s -> {
 			Abilities ab = s.getAbilities();
@@ -563,8 +657,13 @@ public final class Movement {
 	}
 
 	private void add(@Nullable Vec3 push, Consumer<SimPlayer> apply, String what) {
+		add(push, apply, what, 0);
+	}
+
+	/** room: how far off the push may be, for ones the client works out itself. */
+	private void add(@Nullable Vec3 push, Consumer<SimPlayer> apply, String what, double room) {
 		motionStamp = ac.lag.stamp();
-		events.add(new Event(seq++, ac.lag.stamp(), push, apply, what));
+		events.add(new Event(seq++, ac.lag.stamp(), push, apply, what, room));
 		if (events.size() > 256) {
 			// the client stopped answering pings; start over when it does
 			clearEvents();
@@ -824,6 +923,10 @@ public final class Movement {
 			ripKnock = 0;
 		}
 		if (why != null) {
+			// While a game mode change is on its way it can still fall and get hurt, so a ground claim in mid-air
+			// doesn't end the fall (no flag, we don't follow it closely enough here for that).
+			if (saysGround && "game mode".equals(why) && !ac.mightBeCreative() && target != null && clientLast != null
+					&& nothingUnder(pl, target) && nothingUnder(pl, clientLast)) dev.wardenworks.anticheat.platform.Priv.setOnGround(p, false);
 			follow(pl, why);
 			return false;
 		}
@@ -907,7 +1010,10 @@ public final class Movement {
 		plan.hungry = hungryForSure();
 		plan.trustCollision = trustCollision;
 		double allow = allowance(pl, s, can);
-		if (warmup > 0) allow += warmup == WARMUP ? 4.0 : 0.5;
+		if (warmup > 0) {
+			allow += warmup == WARMUP ? 4.0 : 0.5;
+			blockRoom = false;
+		}
 
 		s.save(base);
 		keptFaces = keptFaces(claimed != null ? claimed : clientLast);
@@ -1171,6 +1277,7 @@ public final class Movement {
 			if (fluidAt(s, before) != fp || fluidAt(s, claimed) != fp) fluidEdgeTick = ac.clientTicks;
 		}
 		knocked = pushForced && primaryK >= 1;
+		tickFromVy = fromVy;
 		double excess = exact ? 0 : excess(claimed, pred, before, bestOff, allow, 0);
 		if (excess > 0 && latePushLeft > 0 && ac.clientTicks - latePushTick <= 3) {
 			double with = excess(claimed, pred, before, bestOff, allow, latePushLeft);
@@ -1202,7 +1309,7 @@ public final class Movement {
 				drop = violation(claimed != null ? claimed : clientLast, pred, before, bestOff, pushForced && primaryK >= 1, fromGround);
 			}
 			if (drop) ghostOn = false;
-			else resync(claimed != null ? claimed : clientLast, pred, before, !waiting, fromGround);
+			else resync(claimed != null ? claimed : clientLast, pred, before, !waiting && !(lidOnly && excess <= 0), fromGround);
 		} else if (allow == 0 && warmup == 0) {
 			history.add(pred);
 			if (history.size() > 10) history.poll();
@@ -1424,7 +1531,23 @@ public final class Movement {
 		return new Vec3(x ? 0 : d.x, y ? 0 : d.y, z ? 0 : d.z);
 	}
 
+	/**
+	 * The room this tick is only for blocks the client may see differently. Those can hold it up or let it step or jump
+	 * where our copy can't, but never lift it farther than that: the room of a whole block let a step cheat through.
+	 */
+	private boolean blockRoom;
+	/** The most a push it may have by now throws it up, and how fast it went up or down when the tick started. */
+	private double blockPushUp, tickFromVy;
+
 	private double excess(@Nullable Vec3 claimed, Vec3 pred, Vec3 before, double off, double allow, double latePush) {
+		double r = excessOf(claimed, pred, before, off, allow, latePush);
+		// (falling fast it may have bounced off slime or a bed that's gone here)
+		if (!blockRoom || claimed == null || sim == null || tickFromVy < -0.5) return r;
+		double most = Math.max(Math.max(sim.maxUpStep(), sim.jumpRise()), Math.max(pred.y - before.y, Math.max(0, tickFromVy) + blockPushUp)) + 0.05;
+		return Math.max(r, claimed.y - before.y - most);
+	}
+
+	private double excessOf(@Nullable Vec3 claimed, Vec3 pred, Vec3 before, double off, double allow, double latePush) {
 		// no position in the packet: it says it stayed where it was last
 		Vec3 at = claimed != null ? claimed : clientLast;
 		if (at == null) return off - allow;
@@ -1551,7 +1674,10 @@ public final class Movement {
 		// in under the allowance, like a block-high step, mustn't turn into upward speed for the next ticks.
 		// (Running into a wall in water or lava does that too, see fluidBump.)
 		boolean bump = saysWall && sim.horizontalCollision && sim.getDeltaMovement().y == 0.3F && (sim.isInWater() || sim.isInLava());
-		if (under && sim.getDeltaMovement().y > 0 && !bump && !bouncy(sim)) {
+		// Nor falling faster than one tick of gravity: the floor stopped it (one that got lower under it, like soul sand
+		// where grass was, looked like a fall that goes on).
+		double vy = sim.getDeltaMovement().y;
+		if (under && (vy > 0 || vy < -sim.gravity() * 0.98 - 1e-6 && !sim.isInWater() && !sim.isInLava()) && !bump && !bouncy(sim)) {
 			Vec3 w = sim.getDeltaMovement();
 			sim.setDeltaMovement(w.x, -sim.gravity() * 0.98, w.z);
 		}
@@ -2059,9 +2185,14 @@ public final class Movement {
 		AABB reach = box.expandTowards(s.getDeltaMovement());
 		// and where a push it may have by now can throw it
 		int n0 = 0;
+		blockPushUp = 0;
 		for (Event e : events) {
 			if (n0++ >= can) break;
-			if (e.push != null) reach = reach.expandTowards(e.push);
+			if (e.push != null) {
+				reach = reach.expandTowards(e.push);
+				blockPushUp += Math.max(0, e.push.y) + e.room;
+			}
+			allow += e.room;
 		}
 		AABB area = reach.inflate(1.0);
 		// Blocks the client may see differently. The tick after too: a block that came late (water put down right
@@ -2073,8 +2204,18 @@ public final class Movement {
 			allow += 1.0;
 		} else if (ac.clientTicks - unsureAt <= 1) {
 			allow += 1.0;
+		} else if (ac.clientTicks - unsureAt == 2 && lastOffset > MATCH) {
+			// That tick missed too, so the speed we took over from it may be off by what the wrong floor kept or slowed:
+			// soul sand and honey leave 40%, ice nearly all. One tick later it's right again.
+			allow += Math.min(0.5, 0.04 + lastMoveLength * 0.6);
 		}
+		double forBlocks = allow;
 		if (AntiCheat.pistonNear(pl.level(), box.inflate(2.0))) allow += 1.5;
+		lidOnly = false;
+		if (lidNear(reach.inflate(0.1))) {
+			lidOnly = allow == 0;
+			allow += LID_ROOM;
+		}
 		for (Entity e : pl.level().getEntities(pl, area.inflate(3.0), e -> !e.isSpectator())) {
 			// how far it really moved last tick (its velocity can be big while it stands still, like a mob with no AI)
 			double moved = Math.min(2.0, Math.sqrt(e.distanceToSqr(e.xo, e.yo, e.zo)));
@@ -2100,6 +2241,8 @@ public final class Movement {
 			allowSide += 0.075 * m[5];
 		});
 		allow += allowSide - sideBefore;
+		// (mobs pushing only push sideways)
+		blockRoom = forBlocks > 0 && allow - allowSide - forBlocks < 1e-9;
 		return allow;
 	}
 
@@ -2220,7 +2363,7 @@ public final class Movement {
 		if (ac.mightBeSpectator() || pl.isPassenger()) return false;
 		double w = pl.getBbWidth() / 2 + 0.01;
 		AABB feet = new AABB(at.x - w, at.y - 0.6, at.z - w, at.x + w, at.y + 0.01, at.z + w);
-		if (ac.world.unsureForSim(feet.inflate(0.5)) || ac.world.antiEspFakeIn(feet.inflate(0.1)) || AntiCheat.pistonNear(pl.level(), feet.inflate(2.0))) return false;
+		if (ac.world.unsureForSim(feet.inflate(0.5)) || ac.world.antiEspFakeIn(feet.inflate(0.1)) || AntiCheat.pistonNear(pl.level(), feet.inflate(2.0)) || lidNear(feet)) return false;
 		if (!pl.level().getEntities(pl, feet.inflate(2.0), e -> !e.isSpectator() && dev.wardenworks.anticheat.platform.V.collides(e, pl)).isEmpty()) return false;
 		// through our copy, so it counts the blocks the client was sent (fake stone from Anti-ESP is solid to it)
 		return sim != null ? pl.level().noCollision(sim, feet) : pl.level().noCollision(pl, feet);

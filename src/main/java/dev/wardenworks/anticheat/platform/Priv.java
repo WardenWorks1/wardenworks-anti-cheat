@@ -88,6 +88,7 @@ public final class Priv {
 	private static final VarHandle NO_JUMP_DELAY = var(LivingEntity.class, "noJumpDelay");
 	private static final VarHandle ATTACHED_TO = var(FireworkRocketEntity.class, "attachedToEntity");
 	private static final VarHandle INTERACT_ID = var(ServerboundInteractPacket.class, "entityId");
+	private static final VarHandle EVENT_ENTITY_ID = var(net.minecraft.network.protocol.game.ClientboundEntityEventPacket.class, "entityId");
 	private static final VarHandle MOVE_ENTITY_ID = var(ClientboundMoveEntityPacket.class, "entityId");
 	private static final Field MOVE_ON_GROUND = field(ServerboundMovePlayerPacket.class, "onGround");
 	private static final VarHandle CONNECTION = var(ServerCommonPacketListenerImpl.class, "connection");
@@ -177,6 +178,10 @@ public final class Priv {
 
 	public static int entityId(ServerboundInteractPacket p) {
 		return (int) INTERACT_ID.get(p);
+	}
+
+	public static int entityId(net.minecraft.network.protocol.game.ClientboundEntityEventPacket p) {
+		return (int) EVENT_ENTITY_ID.get(p);
 	}
 
 	public static int entityId(ClientboundMoveEntityPacket p) {

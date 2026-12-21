@@ -80,6 +80,10 @@ public class SelfTest {
 		level.setWeatherParameters(20 * 60 * 10, 0, false, false);
 		//#endif
 
+		if (RealServer.port() != null) {
+			RealServer.start(server);
+			return;
+		}
 		String only = System.getProperty("wardenworks.selftest.only", "").trim();
 		List<Scenario> list = new ArrayList<>();
 		for (Scenario sc : Scenarios.all()) {
@@ -101,17 +105,38 @@ public class SelfTest {
 		for (Scenario sc : list) {
 			Run r = new Run(sc, i, server, level, new BlockPos(i * 48, ground, 0));
 			i++;
+			waiting.add(r);
+		}
+		LOG.info("[selftest] {} scenarios", waiting.size());
+		if (waiting.isEmpty()) server.halt(false);
+	}
+
+	/** Scenarios that haven't started yet, in order. */
+	private static final java.util.ArrayDeque<Run> waiting = new java.util.ArrayDeque<>();
+	private static int calm;
+
+	/**
+	 * Starts the next few scenarios. All 230 in one tick froze the server for 5 seconds, right as every bot joined, and
+	 * that made a handful of them fail for nothing. So: once the server runs smoothly, about half a tick's worth at a time.
+	 */
+	private static void startSome(long gap) {
+		if (waiting.isEmpty()) return;
+		calm = gap < 70_000_000L ? calm + 1 : 0;
+		if (runs.isEmpty() && calm < 20 && tickCount < 200) return;
+		if (calm < 2 && tickCount % 10 != 0) return;
+		long t0 = System.nanoTime();
+		while (!waiting.isEmpty() && System.nanoTime() - t0 < 25_000_000L) {
+			Run r = waiting.poll();
 			runs.add(r);
 			try {
 				r.clear();
-				sc.setup().accept(r);
+				r.sc.setup().accept(r);
 			} catch (Throwable t) {
-				LOG.error("[selftest] setting up {} failed", sc.name(), t);
+				LOG.error("[selftest] setting up {} failed", r.sc.name(), t);
 				r.setupError = t.toString();
 			}
 		}
-		LOG.info("[selftest] {} scenarios running", runs.size());
-		if (runs.isEmpty()) server.halt(false);
+		if (waiting.isEmpty()) LOG.info("[selftest] all {} scenarios running after {} ticks", runs.size(), tickCount);
 	}
 
 	private static boolean started;
@@ -131,9 +156,9 @@ public class SelfTest {
 	private static long lastTickAt, tickGaps, slowTicks, maxGap, tickCount;
 
 	private static void tick(MinecraftServer server) {
-		long nowNs = System.nanoTime();
+		long nowNs = System.nanoTime(), gap = 0;
 		if (lastTickAt != 0) {
-			long gap = nowNs - lastTickAt;
+			gap = nowNs - lastTickAt;
 			tickGaps += gap;
 			tickCount++;
 			maxGap = Math.max(maxGap, gap);
@@ -146,9 +171,15 @@ public class SelfTest {
 			start(server);
 			return;
 		}
-		if (runs.isEmpty() || finishAt == -2) return;
+		if (RealServer.port() != null) {
+			RealServer.tick();
+			return;
+		}
+		if (finishAt == -2) return;
+		startSome(gap);
+		if (runs.isEmpty()) return;
 		ticks++;
-		boolean allDone = true;
+		boolean allDone = waiting.isEmpty();
 		for (Run r : runs) {
 			if (r.done) continue;
 			allDone = false;

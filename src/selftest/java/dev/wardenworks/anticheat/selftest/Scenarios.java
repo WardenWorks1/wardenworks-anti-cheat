@@ -46,6 +46,86 @@ final class Scenarios {
 		Others.add(l);
 		CpvpScenarios.add(l);
 		Load.add(l);
+		l.add(new Scenario("rod", 300, r -> {
+			// pulled by a fishing rod: the client does that push itself, no velocity packet tells us
+			Bot a = r.bot("a", 0.5, 0, 0.5, 0, 90, 25), b = r.bot("b", 0.5, 0, 6.5, 180, 50, 10);
+			b.player.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.FISHING_ROD));
+			Bot.Script w = wander(r, 31);
+			a.script = (bb, t) -> {
+				if (t > 150) w.tick(bb, t);
+			};
+			b.script = (bb, t) -> {
+				Vec3 at = bb.seenAt(a.player);
+				if (at == null) return;
+				double d = bb.body.p.position().distanceTo(at);
+				bb.press(d > 7, d < 4, t % 60 < 30, t % 60 >= 30, false, false, false);
+				bb.lookAt(at.add(0, 1.2, 0));
+				if (t > 20 && (t % 24 == 0 || t % 24 == 14)) {
+					bb.useItem(false);
+					bb.swing();
+				}
+			};
+			r.check(() -> a.selfPushes < 2 ? "only got pulled " + a.selfPushes + " times" : null);
+		}));
+		//#if MC >= 1.21.6
+		l.add(new Scenario("roar", 260, r -> {
+			// a ravager's roar throws the player on its own client only
+			Bot b = r.bot("", 0.5, 0, 0.5, 0, 90, 25);
+			b.player.addEffect(new MobEffectInstance(dev.wardenworks.anticheat.platform.Fx.RESISTANCE, 20 * 60, 4));
+			var ravager = r.dummy(EntityType.RAVAGER, 3.5, 0, 0.5);
+			Bot.Script w = wander(r, 32);
+			b.script = (bb, t) -> {
+				w.tick(bb, t);
+				Vec3 p = bb.player.position();
+				if (t % 40 == 30) ravager.snapTo(p.x + (t % 80 < 40 ? 3 : -2), p.y, p.z + 1.5, 0, 0);
+				if (t % 40 == 38) r.level.broadcastEntityEvent(ravager, (byte) 69);
+			};
+			r.check(() -> b.selfPushes < 3 ? "only got thrown " + b.selfPushes + " times" : null);
+		}));
+		//#endif
+		l.add(new Scenario("current", 300, r -> {
+			// water flowing around walls: standing in it, walking against and across it
+			r.fill(-7, 0, -7, 7, 1, 7, Blocks.STONE);
+			r.fill(-6, 0, -6, 6, 1, 6, Blocks.AIR);
+			for (int[] c : new int[][] {{-6, -6}, {6, -6}, {-6, 6}, {0, 6}}) r.level.setBlock(r.at(c[0], 0, c[1]), Blocks.WATER.defaultBlockState(), 3);
+			Bot a = r.bot("a", 0.5, 0, 0.5, 0, 80, 20), b = r.bot("b", 2.5, 0, -2.5, 0, 140, 40);
+			a.script = (bb, t) -> {
+			};
+			Bot.Script w = wander(r, 33);
+			b.script = (bb, t) -> {
+				if (t > 60) w.tick(bb, t);
+			};
+		}));
+		l.add(new Scenario("floor_swap", 400, r -> {
+			// the floor changes under running players: other heights, slower and slippery ones, and holes from crystals
+			var floors = new net.minecraft.world.level.block.Block[] {Blocks.STONE, Blocks.SOUL_SAND, Blocks.HONEY_BLOCK, Blocks.BLUE_ICE, Blocks.DIRT_PATH, Blocks.ICE, Blocks.MUD, Blocks.STONE};
+			for (int i = 0; i < 3; i++) {
+				Bot b = r.bot("" + (char) ('a' + i), -4.5 + i * 4, 0, 0.5, 0, 40 + i * 60, 10 + i * 15);
+				Bot.Script w = wander(r, 40 + i);
+				boolean first = i == 0;
+				b.script = (bb, t) -> {
+					w.tick(bb, t);
+					if (first && t > 20 && t % 13 == 0) r.fill(-7, -1, -7, 7, -1, 7, floors[t / 13 % floors.length]);
+				};
+			}
+		}));
+		l.add(new Scenario("flags_off", 60, r -> {
+			// /anticheat flags off is only for the one who typed it, and comes back on
+			Bot a = r.bot("a", 0.5, 0, 0.5, 0, 60, 15), b = r.bot("b", 2.5, 0, 0.5, 0, 60, 15);
+			String[] bad = {null};
+			for (Bot x : new Bot[] {a, b}) x.player.getBukkitEntity().setOp(true);
+			a.script = (bb, t) -> {
+				if (t != 20) return;
+				var pa = a.player.getBukkitEntity();
+				boolean before = dev.wardenworks.anticheat.core.Flags.showsFlags(pa.getUniqueId());
+				dev.wardenworks.anticheat.cmd.AntiCheatCommand.run(pa, new String[] {"flags", "off"});
+				boolean off = dev.wardenworks.anticheat.core.Flags.showsFlags(pa.getUniqueId()), other = dev.wardenworks.anticheat.core.Flags.showsFlags(b.player.getUUID());
+				dev.wardenworks.anticheat.cmd.AntiCheatCommand.run(pa, new String[] {"flags", "on"});
+				boolean on = dev.wardenworks.anticheat.core.Flags.showsFlags(pa.getUniqueId());
+				bad[0] = before && !off && other && on ? "ok" : "before " + before + ", off " + off + ", the other player " + other + ", on again " + on;
+			};
+			r.check(() -> "ok".equals(bad[0]) ? null : "flags on and off: " + bad[0]);
+		}));
 		// last: it puts the world border right through its own patch, with all the others inside
 		l.add(new Scenario("border", 260, Scenarios::border));
 		return l;

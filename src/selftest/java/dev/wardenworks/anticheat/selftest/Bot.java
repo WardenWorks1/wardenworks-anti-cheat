@@ -466,15 +466,15 @@ final class Bot {
 	 */
 	void runDueTicks(long now) {
 		if (nextTick == 0) nextTick = now;
-		int n = 0;
-		while (now >= nextTick && n < 10) {
+		if (now < nextTick) return;
+		// DeltaTracker counts every tick that was due, Minecraft.runTick runs 10 of them and the rest never happen
+		int due = (int) Math.min(Integer.MAX_VALUE, (now - nextTick) / 50_000_000L + 1);
+		nextTick += due * 50_000_000L;
+		for (int n = 0; n < Math.min(10, due); n++) {
 			clientTick();
 			clientTicks++;
-			n++;
 			if (cheats.timerEvery > 0 && clientTicks % cheats.timerEvery == 0) clientTick();
-			nextTick += 50_000_000L;
 		}
-		if (now - nextTick > 500_000_000L) nextTick = now;
 	}
 
 	/** One client tick (Minecraft.tick): packets, keys and clicks, the player tick, then the tick end. */
@@ -781,7 +781,10 @@ final class Bot {
 			case ClientboundRemoveMobEffectPacket e -> {
 				if (self(e.entityId())) body.effectRemoved(e.effect());
 			}
+			case net.minecraft.network.protocol.game.ClientboundEntityEventPacket e -> entityEvent(dev.wardenworks.anticheat.platform.Priv.entityId(e), e.getEventId());
 			case ClientboundSetEntityDataPacket d -> {
+				int[] hook = hooks.get(d.id());
+				if (hook != null) for (var v : d.packedItems()) if (v.id() >= 8 && v.value() instanceof Integer i) hook[1] = i - 1;
 				if (self(d.id())) {
 					body.data(d.packedItems());
 					got.append(" [got data, sprint flag now " + body.p.isSprinting() + "]");
@@ -836,6 +839,7 @@ final class Bot {
 				VecDeltaCodec c = new VecDeltaCodec();
 				c.setBase(new Vec3(a.getX(), a.getY(), a.getZ()));
 				seen.put(a.getId(), c);
+				if (a.getType() == EntityType.FISHING_BOBBER) hooks.put(a.getId(), new int[] {a.getData(), -1});
 				if (a.getType() == EntityType.FIREWORK_ROCKET && level().getEntity(a.getId()) instanceof FireworkRocketEntity r
 						&& dev.wardenworks.anticheat.platform.Priv.attachedTo(r) == player) {
 					rockets.add(a.getId());
@@ -845,6 +849,7 @@ final class Bot {
 				for (int id : r.getEntityIds()) {
 					rockets.remove(id);
 					seen.remove(id);
+					hooks.remove(id);
 				}
 			}
 			case ClientboundMoveEntityPacket m -> {
@@ -884,6 +889,33 @@ final class Bot {
 			default -> {
 			}
 		}
+	}
+
+	/** Fishing hooks on this client: who threw it, and what it's stuck in. */
+	private final Int2ObjectOpenHashMap<int[]> hooks = new Int2ObjectOpenHashMap<>();
+	/** Times it got pulled by a rod or thrown by a roar. */
+	int selfPushes;
+
+	/** What the client does to itself on an entity event: FishingHook.pullEntity and Ravager.applyRoarKnockbackClient. */
+	private void entityEvent(int id, byte event) {
+		SimPlayer s = body.p;
+		VecDeltaCodec c = seen.get(id);
+		if (event == 31 && hooks.containsKey(id) && self(hooks.get(id)[1])) {
+			VecDeltaCodec o = seen.get(hooks.get(id)[0]);
+			if (o == null || cheats.antiKb) return;
+			Vec3 at = o.getBase();
+			s.setDeltaMovement(s.getDeltaMovement().add((at.x - s.getX()) * 0.1, (at.y - s.getY(0.8)) * 0.1, (at.z - s.getZ()) * 0.1));
+			selfPushes++;
+		}
+		//#if MC >= 1.21.6
+		if (event == 69 && c != null && level().getEntity(id) instanceof net.minecraft.world.entity.monster.Ravager r && !cheats.antiKb) {
+			Vec3 at = c.getBase();
+			if (!r.getDimensions(r.getPose()).makeBoundingBox(at).inflate(4).intersects(s.getBoundingBox())) return;
+			double dx = s.getX() - at.x, dz = s.getZ() - at.z, f = Math.max(dx * dx + dz * dz, 0.001);
+			s.push(dx / f * 4.0, 0.2, dz / f * 4.0);
+			selfPushes++;
+		}
+		//#endif
 	}
 
 	/** ClientPacketListener.handleMovePlayer */

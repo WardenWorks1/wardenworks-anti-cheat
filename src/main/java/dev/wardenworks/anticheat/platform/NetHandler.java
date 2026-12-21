@@ -270,6 +270,8 @@ public final class NetHandler extends ChannelDuplexHandler {
 		if (l == null) return false;
 		if (p instanceof ClientboundSetEntityMotionPacket m) return V.motionId(m) == l.player.getId();
 		if (p instanceof ClientboundExplodePacket e) return e.playerKnockback().isPresent();
+		// pushes the client works out itself (see Movement.entityEvent)
+		if (p instanceof net.minecraft.network.protocol.game.ClientboundEntityEventPacket e) return e.getEventId() == 31 || e.getEventId() == 69;
 		if (p instanceof ClientboundBundlePacket b) {
 			for (Packet<?> sub : b.subPackets()) if (pushesSelf(sub)) return true;
 		}

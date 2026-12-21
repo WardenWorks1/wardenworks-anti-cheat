@@ -28,7 +28,7 @@ import net.minecraft.world.phys.shapes.VoxelShape;
  */
 public final class Blocks {
 	/** A click to check against the tick's rotation, with the walls that stood between the eyes and the block then. */
-	private record Aimed(BlockPos pos, Vec3 at, boolean exact, Vec3[] eyes, double range, String what, java.util.List<AABB> walls, boolean walled) {
+	private record Aimed(BlockPos pos, Vec3 at, boolean exact, Vec3[] eyes, double range, String what, java.util.List<AABB> walls, boolean walled, AABB box) {
 	}
 
 	/** A block that breaks the moment it's started, held until this tick's rotation shows it was looked at. */
@@ -125,7 +125,7 @@ public final class Blocks {
 					if (airRate(pos) < 1) remember(pos, ac.clientTicks);
 				}
 				Vec3[] eyes = ac.combat.eyes(pl);
-				Aimed aim = new Aimed(pos, Vec3.atCenterOf(pos), false, eyes, pl.blockInteractionRange(), "started breaking", walls(eyes, pos), false);
+				Aimed aim = new Aimed(pos, Vec3.atCenterOf(pos), false, eyes, pl.blockInteractionRange(), "started breaking", walls(eyes, pos), false, digBox(dev.wardenworks.anticheat.platform.V.level(pl), pos));
 				aimed.add(aim);
 				if (locked()) return refuse(pos, p.getSequence(), null);
 				// A block that breaks right away would be gone before this tick's rotation comes (it's sent after the
@@ -287,7 +287,7 @@ public final class Blocks {
 		// The clicked spot is where the look ray hit, whatever the rotation: a wall on the line from every eye to it
 		// is known right now, so the click is stopped before it opens or places anything.
 		boolean walled = !pl.isPassenger() && behindWall(eyes, hit.getLocation(), walls);
-		aimed.add(new Aimed(pos, hit.getLocation(), true, eyes, pl.blockInteractionRange(), "clicked a block", walls, walled));
+		aimed.add(new Aimed(pos, hit.getLocation(), true, eyes, pl.blockInteractionRange(), "clicked a block", walls, walled, new AABB(pos)));
 		if (walled && ac.flag(Check.WALL, "Ghost Hand", 1, "clicked a block through a wall")) {
 			lock();
 			return refuse(pos, p.getSequence(), hit.getDirection());
@@ -351,7 +351,7 @@ public final class Blocks {
 		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
 		double range = pl.blockInteractionRange() + Combat.POS_SLACK + Combat.EPS + (pl.isPassenger() ? 1 : 0);
 		Vec3[] eyes = ac.combat.eyes(pl);
-		AABB box = new AABB(pos);
+		AABB box = hit != null ? new AABB(pos) : digBox(level, pos);
 		double best = Double.MAX_VALUE;
 		for (Vec3 e : eyes) best = Math.min(best, hit != null ? e.distanceTo(hit.getLocation()) : Combat.distance(e, box));
 		if (best > range) return String.format(Locale.ROOT, "%.2f blocks away, max %.2f", best, pl.blockInteractionRange());
@@ -591,7 +591,7 @@ public final class Blocks {
 					if (off > 0.03 + Combat.POS_SLACK) continue;
 					t = along;
 				} else {
-					t = Combat.entry(eye, look, new AABB(a.pos).inflate(Combat.POS_SLACK + Combat.EPS), a.range + 1);
+					t = Combat.entry(eye, look, a.box.inflate(Combat.POS_SLACK + Combat.EPS), a.range + 1);
 					if (t < 0) continue;
 					nearest = Math.min(nearest, t);
 				}
@@ -658,6 +658,25 @@ public final class Blocks {
 		return true;
 	}
 
+	/**
+	 * Where a dig on this block can be aimed at: the block, and the lid of a shulker box, which sticks half a block out
+	 * while it's open or still closing. (Closing a kit and breaking the box right after, looking at the lid.)
+	 */
+	private static AABB digBox(ServerLevel level, BlockPos pos) {
+		BlockState st = level.getBlockState(pos);
+		AABB b = new AABB(pos);
+		if (!(st.getBlock() instanceof net.minecraft.world.level.block.ShulkerBoxBlock)) return b;
+		Direction d = st.getValue(net.minecraft.world.level.block.ShulkerBoxBlock.FACING);
+		return b.expandTowards(d.getStepX() * 0.5, d.getStepY() * 0.5, d.getStepZ() * 0.5);
+	}
+
+	/** What the client's look can hit of a block. A shulker box without its lid, that's somewhere else on the client while it moves. */
+	static VoxelShape outline(BlockState st, ServerLevel level, BlockPos pos, CollisionContext ctx) {
+		// a block a piston is moving is a bit farther or less far on the client
+		if (st.getBlock() instanceof net.minecraft.world.level.block.piston.MovingPistonBlock) return net.minecraft.world.phys.shapes.Shapes.empty();
+		return st.getBlock() instanceof net.minecraft.world.level.block.ShulkerBoxBlock ? net.minecraft.world.phys.shapes.Shapes.block() : st.getShape(level, pos, ctx);
+	}
+
 	/** Does what vanilla does with a start packet, now that the look checked out. */
 	private void breakNow(Pending h) {
 		ServerPlayer pl = ac.player();
@@ -693,7 +712,7 @@ public final class Blocks {
 					BlockState st = level.getBlockState(m);
 					if (st.isAir() || st.getCollisionShape(level, m, ctx).isEmpty()) continue;
 					if (st.getBlock() instanceof net.minecraft.world.level.block.ScaffoldingBlock || st.getBlock() instanceof net.minecraft.world.level.block.LightBlock) continue;
-					for (AABB b : st.getShape(level, m, ctx).toAabbs()) {
+					for (AABB b : outline(st, level, m, ctx).toAabbs()) {
 						// The look ray has to go well into a wall to count. Just clipping a corner or an edge (0.02 did)
 						// flagged legit clicks: the client's eye can be a hair off from ours. Ghost hand goes right through.
 						AABB small = b.move(m).deflate(0.08);
@@ -715,6 +734,8 @@ public final class Blocks {
 		for (var e : pl.level().getEntities(pl, around, e -> !e.isSpectator() && e.isPickable())) {
 			// a rider's spot is never sent, so we don't have a sure one
 			if (e.isPassenger() || e.getRootVehicle() == pl.getRootVehicle()) continue;
+			// frames and paintings are flat on the wall, nothing to hide behind
+			if (e instanceof net.minecraft.world.entity.decoration.BlockAttachedEntity) continue;
 			AABB box = ac.entities.settledBox(e.getId(), e.getBbWidth(), e.getBbHeight());
 			if (box == null) continue;
 			// a little smaller than it is, so being off by a hair never counts

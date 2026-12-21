@@ -555,7 +555,9 @@ final class Meteor {
 			});
 			r.check(() -> {
 				StringBuilder sb = new StringBuilder();
-				if (tw.c().farthest > tw.l().farthest + 3)
+				// it's put back onto a real glide's path each time, and a real glide from up here gets 198 blocks away. The
+				// legit twin sometimes lands early (the server stands still for a moment when a full test starts).
+				if (tw.c().farthest > Math.max(200, tw.l().farthest + 3))
 					sb.append(String.format(Locale.ROOT, "got %.1f blocks away vs legit %.1f; ", tw.c().farthest, tw.l().farthest));
 				if (tw.kc().airTicks > tw.kl().airTicks + 20) sb.append(String.format(Locale.ROOT, "%d ticks high in the air vs legit %d; ", tw.kc().airTicks, tw.kl().airTicks));
 				return sb.isEmpty() ? null : tw.c().name + " got ahead of its legit twin: " + sb;

@@ -112,6 +112,10 @@ public final class Outgoing {
 				ac.entities.add(a);
 				if (a.getType() == net.minecraft.world.entity.EntityType.FIREWORK_ROCKET) ac.movement.rocketSent(a.getId());
 			}
+			case net.minecraft.network.protocol.game.ClientboundBlockEventPacket e -> {
+				if (e.getBlock() instanceof net.minecraft.world.level.block.ShulkerBoxBlock) ac.movement.lidMoving(e.getPos());
+			}
+			case net.minecraft.network.protocol.game.ClientboundEntityEventPacket e -> ac.movement.entityEvent(dev.wardenworks.anticheat.platform.Priv.entityId(e), e.getEventId());
 			case ClientboundRemoveEntitiesPacket r -> {
 				ac.entities.remove(r.getEntityIds());
 				ac.movement.removed(r.getEntityIds());

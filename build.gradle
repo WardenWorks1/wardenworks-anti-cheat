@@ -59,6 +59,8 @@ class Pre {
 		['MC < 1.21.5', /\.gameMode\(\)/, '.gameMode.getGameModeForPlayer()'],
 		['MC < 1.21.5', /\.stateId\(\)/, '.getStateId()'],
 		['MC < 1.21.5', /\.snapTo\(/, '.moveTo('],
+		// 1.21.11 moved it to its own package
+		['MC < 1.21.11', /\banimal\.happyghast\.HappyGhast\b/, 'animal.HappyGhast'],
 		// 26.1 renamed the click kind
 		['MC >= 26.1', /\bClickType\b/, 'ContainerInput'],
 		['MC >= 26.1', /\.clickType\(\)/, '.containerInput()'],

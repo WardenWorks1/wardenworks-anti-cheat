@@ -70,6 +70,9 @@ public final class ClientEntities {
 		int pushes;
 		/** An end crystal, and whether this client hit it (client mods take a crystal away the moment they hit it). */
 		boolean crystal, crystalHit;
+		/** A fishing hook: who threw it, and what it's stuck in (-1 for nothing). */
+		int owner = -1, hooked = -1;
+		boolean ravager;
 		/** Where its middle may be, over all positions kept (kept up to date while boundsOk). */
 		double minX, minZ, maxX, maxZ;
 		boolean boundsOk;
@@ -234,6 +237,8 @@ public final class ClientEntities {
 		Tracked old = map.get(p.getId());
 		t.spawnStamp = old != null ? old.spawnStamp : t.positions.get(0).stamp;
 		t.crystal = p.getType() == net.minecraft.world.entity.EntityType.END_CRYSTAL;
+		if (p.getType() == net.minecraft.world.entity.EntityType.FISHING_BOBBER) t.owner = p.getData();
+		t.ravager = p.getType() == net.minecraft.world.entity.EntityType.RAVAGER;
 		map.put(p.getId(), t);
 		gone.remove(p.getId());
 		if (AntiCheat.server != null) {
@@ -340,6 +345,12 @@ public final class ClientEntities {
 	}
 
 	public void data(ClientboundSetEntityDataPacket p) {
+		Tracked t = map.get(p.id());
+		if (t != null && t.owner >= 0) {
+			// FishingHook.DATA_HOOKED_ENTITY: the only number a hook has past Entity's own eight, the id plus one
+			for (var v : p.packedItems()) if (v.id() >= 8 && v.value() instanceof Integer i) t.hooked = i - 1;
+			return;
+		}
 		sizeMayChange(p.id());
 	}
 
@@ -452,6 +463,24 @@ public final class ClientEntities {
 		return i < t.left.size() ? t.left.get(i) : t.positions.get(i - t.left.size());
 	}
 
+	/** Boxes that aren't just a width and a height around the spot we sent. */
+	private static @Nullable AABB shape(net.minecraft.world.entity.Entity e, @Nullable AABB box) {
+		if (box == null) return null;
+		// Item frames, paintings and leash knots are sent with the corner of their block and hang flat on the wall. They
+		// never move. (A frame gets a bit bigger with a map in it.)
+		if (e instanceof net.minecraft.world.entity.decoration.BlockAttachedEntity) return e.getBoundingBox().inflate(0.13);
+		// an open shulker sticks out up to a whole block, and opens a bit earlier or later on the client
+		if (e instanceof net.minecraft.world.entity.monster.Shulker s) {
+			var d = s.getAttachFace().getOpposite();
+			double open = s.getScale();
+			return box.expandTowards(d.getStepX() * open, d.getStepY() * open, d.getStepZ() * open);
+		}
+		if (e.getType() == net.minecraft.world.entity.EntityType.WIND_CHARGE || e.getType() == net.minecraft.world.entity.EntityType.BREEZE_WIND_CHARGE) {
+			return box.expandTowards(0, -0.15, 0);
+		}
+		return box;
+	}
+
 	/**
 	 * The box a target could be in on the client right now. A rider's spot is never sent, it goes wherever the client
 	 * has its vehicle. Null if we can't tell.
@@ -463,7 +492,7 @@ public final class ClientEntities {
 		if (t.vehicle != (e.getVehicle() == null ? -1 : e.getVehicle().getId())) return null;
 		boolean late = System.nanoTime() - t.rideNanos > AntiCheat.config.maxPing * 1_000_000L;
 		if (t.rideStamp >= 0 && !late || ac.clientTicks - t.rideTick < SETTLE_TICKS) return null;
-		if (!e.isPassenger()) return possibleBox(e.getId(), e.getBbWidth(), e.getBbHeight());
+		if (!e.isPassenger()) return shape(e, possibleBox(e.getId(), e.getBbWidth(), e.getBbHeight()));
 		var root = e.getRootVehicle();
 		AABB r = possibleBox(root.getId(), 0, 0);
 		if (r == null) return null;
@@ -550,6 +579,46 @@ public final class ClientEntities {
 		t.maxX = maxX;
 		t.maxZ = maxZ;
 		t.boundsOk = true;
+	}
+
+	/** Is this a fishing hook stuck in that entity on the client? */
+	public boolean hookedIn(int hook, int entity) {
+		Tracked t = map.get(hook);
+		return t != null && t.owner >= 0 && t.hooked == entity;
+	}
+
+	/** Who threw this fishing hook, if the client has them too. -1 if not. */
+	public int hookOwner(int hook) {
+		Tracked t = map.get(hook);
+		return t == null || !map.containsKey(t.owner) ? -1 : t.owner;
+	}
+
+	public boolean ravager(int id) {
+		Tracked t = map.get(id);
+		return t != null && t.ravager;
+	}
+
+	/**
+	 * Where the client shows this entity when it reads the packet we just sent: {min x, y, z, max x, y, z}. Packets come
+	 * in order, so that's on the way to the last spot we sent, however far behind the client is.
+	 */
+	public double @Nullable [] spotNow(int id) {
+		Tracked t = map.get(id);
+		if (t == null || t.positions.isEmpty()) return null;
+		double[] b = {Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE, -Double.MAX_VALUE, -Double.MAX_VALUE, -Double.MAX_VALUE};
+		long now = System.nanoTime();
+		for (int i = t.positions.size() - 1; i >= 0; i--) {
+			Pos p = t.positions.get(i);
+			b[0] = Math.min(b[0], p.x);
+			b[1] = Math.min(b[1], p.y);
+			b[2] = Math.min(b[2], p.z);
+			b[3] = Math.max(b[3], p.x);
+			b[4] = Math.max(b[4], p.y);
+			b[5] = Math.max(b[5], p.z);
+			// it got this one long enough ago to be all the way there
+			if (now - p.sentNanos > 250_000_000L) break;
+		}
+		return b;
 	}
 
 	/** The widest the entity may be on the client (a size change on its way), at least this. */

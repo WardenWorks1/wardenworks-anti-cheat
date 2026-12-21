@@ -542,7 +542,7 @@ public final class Combat {
 		if (s.isAir() || s.getCollisionShape(level, pos, ctx).isEmpty()) return false;
 		// their outline depends on what the player holds, which can change this tick
 		if (s.getBlock() instanceof net.minecraft.world.level.block.ScaffoldingBlock || s.getBlock() instanceof net.minecraft.world.level.block.LightBlock) return false;
-		VoxelShape outline = s.getShape(level, pos, ctx);
+		VoxelShape outline = Blocks.outline(s, level, pos, ctx);
 		if (outline.isEmpty()) return false;
 		if (margin > 0) {
 			for (AABB b : outline.toAabbs()) {

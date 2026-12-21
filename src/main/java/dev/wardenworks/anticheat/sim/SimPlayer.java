@@ -487,6 +487,14 @@ public final class SimPlayer extends Player {
 	}
 	//#endif
 
+	//#if MC >= 1.21.6
+	/** The client can stand on a happy ghast that's moving, the server's rule says it can't. */
+	@Override
+	public boolean canCollideWith(net.minecraft.world.entity.Entity e) {
+		return dev.wardenworks.anticheat.platform.V.ghastTop(e, this, 0) && !isPassengerOfSameVehicle(e) || super.canCollideWith(e);
+	}
+	//#endif
+
 	/** Vanilla's rule. Paper also counts a player that isn't in a world as frozen, and the copy never is in one. */
 	@Override
 	protected boolean isImmobile() {
@@ -748,6 +756,11 @@ public final class SimPlayer extends Player {
 	/** In cobweb, berry bushes, powder snow, or on soul sand or honey. */
 	boolean slowedByBlock() {
 		return stuckSpeedMultiplier.lengthSqr() > 1.0E-7 || getBlockSpeedFactor() < 1.0F || isInPowderSnow || wasInPowderSnow;
+	}
+
+	/** How far up a jump goes in its first tick, on any block. */
+	double jumpRise() {
+		return Math.max(getJumpPower(), getAttributeValue(Attributes.JUMP_STRENGTH) + getJumpBoostPower());
 	}
 
 	double gravity() {
