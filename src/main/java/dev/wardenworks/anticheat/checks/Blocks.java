@@ -655,7 +655,9 @@ public final class Blocks {
 
 	public void tickEnd() {
 		if (!aimed.isEmpty()) {
-			if (ac.movement.riding()) {
+			// No move this tick. That's a client that didn't turn, or one that sends none at all: still loading in, or
+			// watching through something else's eyes in spectator. Then we don't know where it looks.
+			if (ac.movement.riding() || !ac.clientLoaded || ac.mightBeSpectator()) {
 				aimed.clear();
 				if (pending != null) breakNow(pending);
 				pending = null;
