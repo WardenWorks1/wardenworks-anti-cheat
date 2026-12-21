@@ -150,8 +150,14 @@ public final class Outgoing {
 				}
 			}
 			case ClientboundSetHealthPacket h -> ac.movement.healthSent(h.getFood());
-			case net.minecraft.network.protocol.game.ClientboundOpenScreenPacket o -> ac.menuOpened(o.getContainerId());
-			case net.minecraft.network.protocol.game.ClientboundContainerClosePacket c -> ac.screenSent();
+			case net.minecraft.network.protocol.game.ClientboundOpenScreenPacket o -> {
+				ac.note("> server opened menu #" + o.getContainerId());
+				ac.menuOpened(o.getContainerId());
+			}
+			case net.minecraft.network.protocol.game.ClientboundContainerClosePacket c -> {
+				ac.note("> server closed the screen");
+				ac.screenSent();
+			}
 			case net.minecraft.network.protocol.game.ClientboundOpenBookPacket b -> ac.screenSent();
 			case net.minecraft.network.protocol.game.ClientboundOpenSignEditorPacket b -> ac.screenSent();
 			//#if MC >= 1.21.6

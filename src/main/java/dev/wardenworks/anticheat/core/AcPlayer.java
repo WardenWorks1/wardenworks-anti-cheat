@@ -284,7 +284,10 @@ public final class AcPlayer {
 			case ServerboundMovePlayerPacket m when m.hasPosition() ->
 					String.format(Locale.ROOT, " %.4f %.4f %.4f%s%s%s", m.getX(0), m.getY(0), m.getZ(0), m.hasRotation() ? String.format(Locale.ROOT, " yaw %.1f", m.getYRot(0)) : "",
 							m.isOnGround() ? " ground" : "", m.horizontalCollision() ? " wall" : "");
-			case ServerboundMovePlayerPacket m when m.hasRotation() -> String.format(Locale.ROOT, " yaw %.1f", m.getYRot(0));
+			case ServerboundMovePlayerPacket m when m.hasRotation() -> String.format(Locale.ROOT, " yaw %.2f pitch %.2f", m.getYRot(0), m.getXRot(0));
+			case net.minecraft.network.protocol.game.ServerboundContainerClickPacket c ->
+					" #" + c.containerId() + " slot " + c.slotNum() + " " + c.clickType().name().toLowerCase(Locale.ROOT) + " " + c.buttonNum();
+			case net.minecraft.network.protocol.game.ServerboundContainerClosePacket c -> " #" + c.getContainerId();
 			case Packet<?> i when i instanceof net.minecraft.network.protocol.game.ServerboundInteractPacket || Combat.isAttack(i) -> {
 				var e = conn.player.level().getEntity(Combat.targetId(i));
 				yield (Combat.isAttack(i) ? " attack " : " use ") + (e == null ? "?" : e.getType().toShortString()

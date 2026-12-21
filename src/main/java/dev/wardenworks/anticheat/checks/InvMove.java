@@ -7,7 +7,6 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.protocol.game.ServerboundContainerClickPacket;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.EquipmentSlot;
-import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.item.ItemStack;
@@ -17,9 +16,9 @@ import net.minecraft.world.item.equipment.Equippable;
 /**
  * Inventory clicks a vanilla client can't send.
  * <p>
- * InvMove: opening a screen lets go of every key on a vanilla client, and the "keys let go" packet goes out in that
- * same tick, before any click can happen (clicks come between ticks). So a click while the keys are still held never
- * comes from a vanilla client.
+ * Only clicks that matter in a fight get flagged (Auto Totem, Offhand, Chest Swap, Auto Armor). Plain clicks
+ * (Inventory Click, Inventory Cleaner, Chest Stealer) and walking with a screen open (Inventory Move) were taken out
+ * on purpose: too many client mods do those.
  * <p>
  * Auto Totem, Offhand, Chest Swap, Auto Armor and the like: the client reads its keys (hit, use, dig, swing, drop,
  * hotbar) only with no screen open, and only inside a tick, while clicks come between ticks. So a click after one of
@@ -28,17 +27,16 @@ import net.minecraft.world.item.equipment.Equippable;
  * <p>
  * Turning: with a screen open the mouse is let go and doesn't turn the player (MouseHandler only turns it while
  * the mouse is grabbed, and Minecraft.setScreen lets go of it). The rotation the client sends in the tick it opened
- * the screen is its last one until the screen closes, and the close packet comes before any turn. So a new rotation
- * after a click with no close in between means no screen was open. Same tick: the clicks get undone. Later: the
- * player's clicks get refused for the next 5 seconds.
+ * the screen is its last one until the screen closes, and the close packet comes before any turn. So turning right
+ * through a click (a turn at most a tick before it and two after it, with no close) means no screen was open: nobody
+ * opens, clicks and closes a screen that fast. Same tick: the clicks get undone. Later: the player's clicks get
+ * refused for the next 5 seconds.
+ * <p>
+ * A slower turn after clicks with no close isn't flagged: some client mods never send the close (seen on a live
+ * server: 92 clicks, 0 closes, menus closed on screen all the same). It just counts as the close.
  */
 public final class InvMove {
 	private final AcPlayer ac;
-	private int streak;
-	private long checkedTick = -1;
-	private boolean dropping;
-	/** Client ticks one of our menus has surely been open. */
-	private int menuTicks;
 	/** The player's inventory before this tick's first click, to undo it. Not kept when an item left the inventory. */
 	private final ArrayList<ItemStack> before = new ArrayList<>(46);
 	private ItemStack beforeCarried = ItemStack.EMPTY;
@@ -48,9 +46,9 @@ public final class InvMove {
 		this.ac = ac;
 	}
 
-	private boolean walking() {
-		Input in = ac.movement.input();
-		return (in.forward() || in.backward() || in.left() || in.right() || in.jump()) && ac.clientLoaded && !ac.player().isPassenger();
+	/** Click kinds that aren't flagged (see the class comment). */
+	private static boolean unflagged(String type) {
+		return type.equals("Inventory Click") || type.equals("Inventory Cleaner") || type.equals("Chest Stealer");
 	}
 
 	/** A container click. Returns true to drop it. */
@@ -72,7 +70,8 @@ public final class InvMove {
 			openType = type;
 		}
 		openTick = ac.clientTicks;
-		if (g.acted != null && !ac.mightBeSpectator()
+		if (ac.clientTicks - lastTurnTick <= 1) turningClickTick = ac.clientTicks;
+		if (g.acted != null && !ac.mightBeSpectator() && !unflagged(type)
 				&& ac.flag(Check.INVENTORY, type, 1, "moved items right after " + g.acted + " in the same tick, so no inventory was open")) {
 			pl.containerMenu.sendAllDataToRemote();
 			return true;
@@ -83,6 +82,8 @@ public final class InvMove {
 			g.clickSeq = ac.screenSeq();
 			g.clickType = type;
 			remember(p.containerId());
+		} else if (unflagged(g.clickType)) {
+			g.clickType = type;
 		}
 		if (p.clickType() == ClickType.THROW || p.slotNum() == AbstractContainerMenu.SLOT_CLICKED_OUTSIDE || p.clickType() == ClickType.CLONE) canUndo = false;
 
@@ -91,26 +92,13 @@ public final class InvMove {
 			pl.containerMenu.sendAllDataToRemote();
 			return true;
 		}
-		// A menu the server opens shows up between ticks, and a click can come in the very next frame, before the tick
-		// that sends the "keys let go" packet. Only flagged once the client had every screen change and ticked after
-		// it; before that a click with keys held is just undone (a real player clicks again a tick later).
-		if (!walking()) return false;
-		if (settled() < 1) {
-			pl.containerMenu.sendAllDataToRemote();
-			return true;
-		}
-		if (checkedTick != ac.clientTicks) {
-			checkedTick = ac.clientTicks;
-			dropping = ac.flag(Check.INVMOVE, "Inventory Move", 1, "clicked in an inventory while walking" + (streak > 0 ? " (" + (streak + 1) + " ticks)" : ""));
-		}
-		if (dropping) pl.containerMenu.sendAllDataToRemote();
-		return dropping;
+		return false;
 	}
 
 	/** A key action came after this tick's click with no close: the click had no screen. True to drop the action. */
 	public boolean keysWithScreen(String what) {
 		AcPlayer.Group g = ac.group;
-		if (!ac.flag(Check.INVENTORY, g.clickType, 1, what + " right after moving items, so no inventory was open")) return false;
+		if (unflagged(g.clickType) || !ac.flag(Check.INVENTORY, g.clickType, 1, what + " right after moving items, so no inventory was open")) return false;
 		g.clickOpen = false;
 		undo();
 		return true;
@@ -185,6 +173,8 @@ public final class InvMove {
 	private long quietUntil;
 	/** Clicks are refused until this client tick. */
 	private long lockUntil;
+	/** The client tick of the last real turn, and of the last click that came right after one. */
+	private long lastTurnTick = Long.MIN_VALUE / 2, turningClickTick = Long.MIN_VALUE / 2;
 
 	/** At the last tick end the client surely had the chunk it stands in (so it was ticking its player). */
 	private boolean chunkOk;
@@ -219,12 +209,19 @@ public final class InvMove {
 		}
 		// riding turns the player (a boat keeps turning a moment after the keys let go), and a teleport can too
 		if (echo || ac.player().isPassenger() || ac.movement.riding()) quietUntil = ac.clientTicks + (echo ? 3 : 20);
-		if (!turned || echo || !open || !openSafe || openSeq != ac.screenSeq() || ac.mightBeSpectator() || ac.clientTicks <= quietUntil) return;
+		if (!turned || echo) return;
+		lastTurnTick = ac.clientTicks;
+		if (!open || !openSafe || openSeq != ac.screenSeq() || ac.mightBeSpectator() || ac.clientTicks <= quietUntil) return;
+		// not turning right through a click: the screen got closed without a close packet (some mods never send it)
+		if (ac.clientTicks - turningClickTick > 2) {
+			open = false;
+			return;
+		}
 		// the server turns the player in these, and a vehicle can turn its rider
 		if (turnStamp >= 0 || ac.clientTicks <= turnWaitUntil || ac.awaitingTeleport() || ac.rotationEchoes > 0 || ac.player().isPassenger() || ac.movement.riding()
 				|| !ac.clientLoaded) return;
 		open = false;
-		if (!ac.flag(Check.INVENTORY, openType, 1, "turned after moving items with no close in between, so no inventory was open")) return;
+		if (unflagged(openType) || !ac.flag(Check.INVENTORY, openType, 1, "turned right through moving items with no close in between, so no inventory was open")) return;
 		lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
 		// the snapshot is from this tick's first click: only good while it's still this tick
 		if (openTick == ac.clientTicks && ac.group.clickOpen) undo();
@@ -250,14 +247,5 @@ public final class InvMove {
 			settledTicks = 0;
 		}
 		settledTicks = ac.screensSettled() ? settledTicks + 1 : 0;
-		if (ac.group.clicked && walking()) streak++;
-		else streak = 0;
-		// The screen lets go of every key when it opens; the "let go" packet can take one more tick.
-		if (ac.menuOpen()) {
-			menuTicks++;
-			if (menuTicks >= 3 && settled() >= 3 && walking() && ac.flag(Check.INVMOVE, "Inventory Move", 1, "walked with a menu open")) ac.player().closeContainer();
-		} else {
-			menuTicks = 0;
-		}
 	}
 }

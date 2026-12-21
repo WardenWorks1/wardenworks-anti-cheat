@@ -25,7 +25,9 @@ import net.minecraft.world.entity.boss.EnderDragonPart;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.RespawnAnchorBlock;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -57,6 +59,8 @@ public final class Pvp {
 	private int entity = -1;
 	private boolean entityCrystal;
 	private String entityName = "";
+	/** This tick: the box of that first entity when it was an end crystal. */
+	private @Nullable AABB crystalBox;
 	/** This tick: the first block clicked. */
 	private @Nullable BlockHitResult block;
 	private boolean blockAnchor;
@@ -175,6 +179,7 @@ public final class Pvp {
 			entity = tracked;
 			entityCrystal = crystal;
 			entityName = name;
+			crystalBox = crystal ? target.getBoundingBox() : null;
 		}
 
 		// The client didn't have it yet. Unknown ones are left to vanilla (it ignores them; plugins' fake NPCs use those).
@@ -211,7 +216,10 @@ public final class Pvp {
 		ItemStack held = ac.player().getItemInHand(p.getHand());
 		String kind = kind(held, hit.getBlockPos());
 		String bad = null;
-		if (entity != -1) {
+		if (entity != -1 && behindCrystal(hit)) {
+			// Crystal Optimizer and the like take the crystal away on the client the moment it's hit, and look again
+			// right away: the click lands on the block the crystal was in front of. Fine, as long as it's right behind it.
+		} else if (entity != -1) {
 			bad = "clicked a block right after " + entityName + " in the same tick";
 			if (kind == null) kind = entityCrystal ? "Auto Crystal" : "Multitask";
 		} else if (block != null && !same(block, hit)) {
@@ -228,6 +236,14 @@ public final class Pvp {
 		}
 		if (locked()) return dropped || refuse(p);
 		return false;
+	}
+
+	/** This tick's first entity was an end crystal and the line from the eye to the clicked spot goes through it. */
+	private boolean behindCrystal(BlockHitResult hit) {
+		if (!entityCrystal || crystalBox == null) return false;
+		AABB box = crystalBox.inflate(0.1);
+		Vec3 eye = ac.player().getEyePosition(), to = hit.getLocation();
+		return box.contains(eye) || box.contains(to) || box.clip(eye, to).isPresent();
 	}
 
 	/** Same spot the client's one pick per tick gives (the packet keeps the spot as floats). */
@@ -268,6 +284,7 @@ public final class Pvp {
 		entity = -1;
 		entityCrystal = false;
 		entityName = "";
+		crystalBox = null;
 		block = null;
 		blockAnchor = false;
 		act = null;

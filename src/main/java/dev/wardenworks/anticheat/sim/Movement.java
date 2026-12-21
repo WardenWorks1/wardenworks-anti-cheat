@@ -472,6 +472,9 @@ public final class Movement {
 	}
 
 	public void velocitySent(Vec3 v, boolean explosion) {
+		double side = Math.sqrt(v.x * v.x + v.z * v.z);
+		// pushes close together (several crystals) add up
+		pushSide = ac.clientTicks - pushSentTick <= 10 ? pushSide + side : side;
 		pushSentTick = ac.clientTicks;
 		// a riptide throw can't go faster than it was going, plus any push like this one
 		ripKnock += v.length();
@@ -1023,6 +1026,20 @@ public final class Movement {
 		double fromVy = bestFrom.delta.y;
 		boolean fromGround = bestFrom.onGround;
 		// drop the packets every state has now
+		// A push the client may have had this tick that our best guess left out, while the guess missed: the client
+		// most likely took it now (a wall or a block on its way made the guess with it look worse), and our copy takes
+		// it again a tick later when it's sure. Seen with crystals going off one after another.
+		if (!shadow && bestOff > MATCH) {
+			int j = 0;
+			for (Event e : events) {
+				if (j >= can) break;
+				if (j >= primaryK && e.push) {
+					latePushTick = ac.clientTicks;
+					break;
+				}
+				j++;
+			}
+		}
 		int done = primaryK;
 		for (int j = 0; j < newAlts; j++) done = Math.min(done, nextK[j]);
 		for (int j = 0; j < done; j++) events.poll();
@@ -1219,6 +1236,17 @@ public final class Movement {
 		if (!f.isEmpty() && m.getY() + f.getHeight(level, m) > eye) r |= 2;
 		return r;
 	}
+	/** At this spot: in water or lava, a block right beside it, and room above with no fluid (the wall climb boost). */
+	private static boolean fluidClimb(SimPlayer s, Vec3 at) {
+		if ((fluidAt(s, at) & 1) == 0) return false;
+		var level = s.level();
+		AABB box = s.getBoundingBox().move(at.subtract(s.position()));
+		AABB side = new AABB(box.minX - 0.02, box.minY + 0.01, box.minZ - 0.02, box.maxX + 0.02, box.maxY - 0.01, box.maxZ + 0.02);
+		if (level.noCollision(s, side)) return false;
+		AABB up = box.move(0, 0.6, 0).deflate(0.01);
+		return level.noCollision(s, up) && !level.containsAnyLiquid(up);
+	}
+
 	/** How much less far than we think the client may walk each tick, on the ground with nothing pushing it. */
 	private static final double WALK_SHORT_SLACK = 0.04;
 	/** The same with no knockback for 2 seconds: going slower than that gets a cheat nothing. */
@@ -1227,6 +1255,10 @@ public final class Movement {
 	private static final double AIR_FAST_SLACK = 0.01;
 	/** Client tick we last sent it knockback or an explosion push. */
 	private long pushSentTick = -1000;
+	/** How strong those pushes were sideways, added up when they came close together. */
+	private double pushSide;
+	/** Client tick a push it may have had was left out of our best guess (see where it's set). */
+	private long latePushTick = -1000;
 
 	private double excess(@Nullable Vec3 claimed, Vec3 pred, Vec3 before, double off, double allow) {
 		// no position in the packet: it says it stayed where it was last
@@ -1242,6 +1274,23 @@ public final class Movement {
 		// right as it goes into or out of water: a little room up or down
 		if (claimed != null && sim != null && !sim.isFallFlying() && ac.clientTicks - fluidEdgeTick <= 2 && d.y != 0) {
 			d = new Vec3(d.x, Math.signum(d.y) * Math.max(0, Math.abs(d.y) - FLUID_EDGE_SLACK), d.z);
+			off = d.length();
+		}
+		// A push the client took a tick before our copy did: our copy got it twice and its speed runs off for a few
+		// ticks. Some room sideways for 3 ticks, at most part of the push itself (missed 0.065 after two crystals).
+		if (claimed != null && ac.clientTicks - latePushTick <= 3 && pushSide > 0) {
+			double h = Math.sqrt(d.x * d.x + d.z * d.z);
+			double cut = Math.min(h, Math.min(0.2, pushSide * 0.6));
+			if (h > 0 && cut > 0) {
+				d = new Vec3(d.x * (h - cut) / h, d.y, d.z * (h - cut) / h);
+				off = d.length();
+			}
+		}
+		// Climbing out of water or lava at a wall: vanilla sets the up speed to 0.3 when it bumps a wall with room above
+		// (LivingEntity.travel), and it goes up 0.3 the next tick (0.34 with jump). Our copy misses the bump when its
+		// sideways guess stops a hair short of the wall. Only next to a real wall, so floating in open water gets none.
+		if (claimed != null && sim != null && d.y > 0 && at.y - before.y > 0.29 && at.y - before.y < 0.345 && fluidClimb(sim, before)) {
+			d = new Vec3(d.x, 0, d.z);
 			off = d.length();
 		}
 		// Walking a hair less far than we think, on the ground with nothing pushing: a little room each tick. Going
