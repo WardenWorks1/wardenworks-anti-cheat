@@ -165,7 +165,16 @@ public final class Blocks {
 				if ((ticks + 1) * (double) digRate < 1 - 1e-4) {
 					int need = (int) Math.ceil(1 / Math.max(digRate, 1e-6));
 					String type = ac.player().hasEffect(dev.wardenworks.anticheat.platform.Fx.MINING_FATIGUE) ? "Anti Fatigue" : "Fast Break";
-					if (ac.flag(Check.BREAK, type, 1, "broke a block in " + ticks + " ticks, needs " + need)) return refuse(was, p.getSequence(), null);
+					String detail = "broke a block in " + ticks + " ticks, needs " + need;
+					// as fast as Haste it doesn't have: a cheat that gives itself Haste on its own screen (the server never
+					// sees that, only the digging). Haste from a beacon or a conduit is on the server, so it's in the speed.
+					int h = type.equals("Fast Break") ? hasteFits(ticks, digRate) : 0;
+					if (h > 0) {
+						int cur = hasteNow();
+						type = "Haste";
+						detail += " (as fast as Haste " + ROMAN[h] + ", it " + (cur > 0 ? "only has Haste " + ROMAN[Math.min(cur, 5)] : "has no Haste") + ")";
+					}
+					if (ac.flag(Check.BREAK, type, 1, detail)) return refuse(was, p.getSequence(), null);
 				}
 				return false;
 			}
@@ -391,6 +400,27 @@ public final class Blocks {
 		float a = s.getDestroyProgress(pl, level, pos);
 		pl.setOnGround(ground);
 		return a;
+	}
+
+	private static final String[] ROMAN = {"", "I", "II", "III", "IV", "V"};
+
+	/** The Haste level the server gave the player (beacon, conduit, commands), 0 for none. */
+	private int hasteNow() {
+		ServerPlayer pl = ac.player();
+		return net.minecraft.world.effect.MobEffectUtil.hasDigSpeed(pl) ? net.minecraft.world.effect.MobEffectUtil.getDigSpeedAmplification(pl) + 1 : 0;
+	}
+
+	/**
+	 * The lowest Haste level (up to V) that would let the client break it in that many ticks, or 0 if Haste can't
+	 * explain it. Haste multiplies the break speed by 1 + 0.2 per level (Player.getDestroySpeed).
+	 */
+	private int hasteFits(long ticks, float rate) {
+		int cur = hasteNow();
+		double base = 1 + 0.2 * cur;
+		for (int h = cur + 1; h <= 5; h++) {
+			if ((ticks + 1) * rate * (1 + 0.2 * h) / base >= 1 - 1e-4) return h;
+		}
+		return 0;
 	}
 
 	/** The client's break speed per tick, at its best (on the ground). */
