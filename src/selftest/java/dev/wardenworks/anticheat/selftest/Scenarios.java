@@ -234,6 +234,12 @@ final class Scenarios {
 		l.add(new Scenario("bubble_down", 200, r -> bubbles(r, true)));
 		l.add(new Scenario("pvp", 320, r -> pvp(r, false, false)));
 		l.add(new Scenario("pvp_sprint", 320, r -> pvp(r, true, false)));
+		// both players fighting back: sprint hits, crits off jumps, w-taps, strafing
+		l.add(new Scenario("pvp_duel", 400, r -> duel(r, 80, 20, 50, 10)));
+		l.add(new Scenario("pvp_duel_lag", 400, r -> duel(r, 160, 40, 110, 30)));
+		// crystal pvp: obsidian and crystals placed by aiming at them, crystals popped next to both, sword hits
+		l.add(new Scenario("cpvp", 400, r -> cpvp(r, 70, 20, 40, 10)));
+		l.add(new Scenario("cpvp_lag", 400, r -> cpvp(r, 150, 40, 100, 25)));
 		l.add(new Scenario("explosion", 240, r -> {
 			Bot b = r.bot("", 0.5, 0, 0.5, 0, 80, 20);
 			b.player.addEffect(new MobEffectInstance(dev.wardenworks.anticheat.platform.Fx.RESISTANCE, 20 * 60, 4));
@@ -2053,6 +2059,125 @@ final class Scenarios {
 			bb.press(phase == 3, phase == 1, phase == 0, phase == 2, t % 37 == 0, false, false);
 		};
 		b.script = hitterScript(a, sprintHits);
+	}
+
+	/** Two bots that can't be hurt (knockback still lands) fighting each other. */
+	static void duel(Run r, int pingA, int jitA, int pingB, int jitB) {
+		Bot a = r.bot("a", 0.5, 0, 0.5, 0, pingA, jitA);
+		Bot b = r.bot("b", 0.5, 0, 4.5, 180, pingB, jitB);
+		for (Bot x : new Bot[] {a, b}) {
+			x.player.addEffect(new MobEffectInstance(dev.wardenworks.anticheat.platform.Fx.RESISTANCE, 20 * 60, 4));
+			x.player.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.DIAMOND_SWORD));
+		}
+		a.script = duelist(b, 11);
+		b.script = duelist(a, 12);
+	}
+
+	static Bot.Script duelist(Bot opp, long seed) {
+		Random rnd = new Random(seed);
+		int[] tap = {0};
+		boolean[] left = {rnd.nextBoolean()};
+		return (bb, t) -> {
+			bb.lookAt(opp.player);
+			Vec3 seen = bb.seenAt(opp.player);
+			double d = seen == null ? 9 : bb.body.p.position().distanceTo(seen);
+			if (t % 23 == 0) left[0] = rnd.nextBoolean();
+			boolean ground = bb.body.p.onGround();
+			boolean fwd = d > 2.3 && tap[0]-- <= 0, back = d < 1.3;
+			boolean jump = ground && d < 4.5 && rnd.nextInt(4) == 0;
+			bb.press(fwd, back, left[0], !left[0], jump, false, fwd);
+			// crits: hits on the way down, or from the ground
+			boolean falling = !ground && bb.body.p.getDeltaMovement().y < 0;
+			if (t > 15 && seen != null && d < 3.0 && bb.ticksSinceAttack() >= 11 && (falling || ground)) {
+				bb.attack(opp.player);
+				tap[0] = 2;
+			}
+		};
+	}
+
+	/** Two bots crystal pvp-ing: obsidian next to the other, a crystal on it, popped, sword hits between. */
+	static void cpvp(Run r, int pingA, int jitA, int pingB, int jitB) {
+		Bot a = r.bot("a", 0.5, 0, 0.5, 0, pingA, jitA);
+		Bot b = r.bot("b", 0.5, 0, 5.5, 180, pingB, jitB);
+		for (Bot x : new Bot[] {a, b}) {
+			x.player.addEffect(new MobEffectInstance(dev.wardenworks.anticheat.platform.Fx.RESISTANCE, 20 * 60, 4));
+			x.player.getInventory().setItem(0, new ItemStack(Items.DIAMOND_SWORD));
+			x.player.getInventory().setItem(1, new ItemStack(Items.OBSIDIAN, 64));
+			x.player.getInventory().setItem(2, new ItemStack(Items.END_CRYSTAL, 64));
+		}
+		a.script = crystaller(b, 21);
+		b.script = crystaller(a, 22);
+	}
+
+	static Bot.Script crystaller(Bot opp, long seed) {
+		Random rnd = new Random(seed);
+		boolean[] left = {false};
+		return (bb, t) -> {
+			if (t % 100 == 50) {
+				bb.player.getInventory().setItem(1, new ItemStack(Items.OBSIDIAN, 64));
+				bb.player.getInventory().setItem(2, new ItemStack(Items.END_CRYSTAL, 64));
+			}
+			Vec3 op = bb.seenAt(opp.player);
+			if (op == null) op = opp.player.position();
+			double d = bb.body.p.position().distanceTo(op);
+			if (t % 19 == 0) left[0] = rnd.nextBoolean();
+			boolean ground = bb.body.p.onGround();
+			boolean fwd = d > 4.0, back = d < 2.0;
+			bb.press(fwd, back, left[0], !left[0], ground && rnd.nextInt(7) == 0, t % 60 > 52, fwd);
+			bb.lookAt(opp.player);
+			if (t < 15) return;
+			var level = bb.level();
+			BlockPos feet = BlockPos.containing(op);
+			switch (t % 5) {
+				case 0 -> {
+					// obsidian on the ground next to them
+					BlockPos g = feet.offset(rnd.nextInt(3) - 1, -1, rnd.nextInt(3) - 1);
+					while (level.getBlockState(g).isAir() && g.getY() > feet.getY() - 4) g = g.below();
+					bb.lookAt(new Vec3(g.getX() + 0.5, g.getY() + 1.0, g.getZ() + 0.5));
+					var hit = bb.pickBlock();
+					if (hit != null && hit.getDirection() == Direction.UP) {
+						bb.hold(1);
+						bb.useOn(hit);
+					}
+				}
+				case 1, 2 -> {
+					// a crystal on obsidian near them
+					for (BlockPos p : BlockPos.betweenClosed(feet.offset(-2, -3, -2), feet.offset(2, 1, 2))) {
+						if (!level.getBlockState(p).is(Blocks.OBSIDIAN) || !level.getBlockState(p.above()).isAir()) continue;
+						if (bb.eye().distanceTo(Vec3.atCenterOf(p)) > 4.0) continue;
+						bb.lookAt(new Vec3(p.getX() + 0.5, p.getY() + 1.0, p.getZ() + 0.5));
+						var hit = bb.pickBlock();
+						if (hit != null && hit.getBlockPos().equals(p) && hit.getDirection() == Direction.UP) {
+							bb.hold(2);
+							bb.useOn(hit);
+							break;
+						}
+					}
+				}
+				case 3 -> {
+					// pop a crystal it has, when nothing is in front of it
+					for (var e : level.getEntities((net.minecraft.world.entity.Entity) null, bb.player.getBoundingBox().inflate(5), e -> e.getType() == EntityType.END_CRYSTAL)) {
+						if (bb.seenAt(e) == null) continue;
+						bb.lookAt(e);
+						Vec3 eye = bb.eye(), end = eye.add(bb.look().scale(3.0));
+						var in = e.getBoundingBox().clip(eye, end);
+						if (in.isEmpty()) continue;
+						var wall = level.clip(new net.minecraft.world.level.ClipContext(eye, in.get(), net.minecraft.world.level.ClipContext.Block.OUTLINE,
+								net.minecraft.world.level.ClipContext.Fluid.NONE, bb.body.p));
+						if (wall.getType() != net.minecraft.world.phys.HitResult.Type.MISS) continue;
+						bb.hold(0);
+						bb.attack(e);
+						break;
+					}
+				}
+				default -> {
+					if (d < 3.0 && bb.ticksSinceAttack() >= 10) {
+						bb.hold(0);
+						bb.attack(opp.player);
+					}
+				}
+			}
+		};
 	}
 
 	static Bot.Script hitterScript(Bot target, boolean sprintHits) {

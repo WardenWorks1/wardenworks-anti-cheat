@@ -69,6 +69,8 @@ public final class Impl implements Entry, Listener {
 			}
 		}
 		AntiCheat.LOG.info("Loaded on {} {}. Players are checked against vanilla movement and combat.", Bukkit.getName(), server.getServerVersion());
+		// after every plugin is on
+		Bukkit.getScheduler().runTask(plugin, dev.wardenworks.anticheat.world.ClientWorld::linkAntiEsp);
 	}
 
 	void endTick() {

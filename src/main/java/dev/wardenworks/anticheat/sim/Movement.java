@@ -347,9 +347,13 @@ public final class Movement {
 		if (v != ac.player()) vehicles.nudged(v.getId());
 	}
 
-	/** A hit this tick. A sprinting hit on something the client thinks it hurt slows it and stops its sprint. */
+	/**
+	 * A hit this tick. A hit with knockback (sprinting, or a Knockback sword) on something the client thinks it hurt
+	 * (Player.causeExtraKnockback) slows it and stops its sprint: a crystal hit with a Knockback sword slows you even
+	 * walking. It only ever slows, so it's allowed whenever it could happen.
+	 */
 	public void attacked(boolean canSlow) {
-		if (ac.clientSprinting && canSlow) gAttackSprint = true;
+		if (canSlow) gAttackSprint = true;
 		attackTick = ac.clientTicks;
 	}
 
@@ -1216,7 +1220,7 @@ public final class Movement {
 		// or broken on the server, the update not there yet). Our copy goes on from the ground too, or the next tick
 		// it would get air speed and air friction and be off (after starting over, or a block vanishing under it).
 		boolean under = saysGround && (!sim.level().noCollision(sim, sim.getBoundingBox().move(0, -0.01, 0))
-				|| ac.world.unsureForSim(sim.getBoundingBox().move(0, -0.5, 0)));
+				|| ac.world.unsureForSim(sim.getBoundingBox().move(0, -0.5, 0)) || ac.world.antiEspFakeIn(sim.getBoundingBox().move(0, -0.5, 0)));
 		if (under && !sim.onGround()) {
 			sim.setOnGround(true);
 			Vec3 w = sim.getDeltaMovement();
@@ -1711,7 +1715,9 @@ public final class Movement {
 		AABB area = box.expandTowards(s.getDeltaMovement()).inflate(1.0);
 		// Blocks the client may see differently. The tick after too: a block that came late (water put down right
 		// as it got teleported in) changes the speed it carries into this tick, while the spot looked the same.
-		if (ac.world.unsureForSim(area)) {
+		// Anti-ESP's fake stone only where the client could bump into it this tick, so a hidden pocket behind a wall
+		// gives nothing
+		if (ac.world.unsureForSim(area) || ac.world.antiEspFakeIn(box.expandTowards(s.getDeltaMovement()).inflate(0.8))) {
 			unsureAt = ac.clientTicks;
 			allow += 1.0;
 		} else if (ac.clientTicks - unsureAt <= 1) {
@@ -1863,7 +1869,7 @@ public final class Movement {
 		if (ac.mightBeSpectator() || pl.isPassenger()) return false;
 		double w = pl.getBbWidth() / 2 + 0.01;
 		AABB feet = new AABB(at.x - w, at.y - 0.6, at.z - w, at.x + w, at.y + 0.01, at.z + w);
-		if (ac.world.unsureForSim(feet.inflate(0.5)) || AntiCheat.pistonNear(pl.level(), feet.inflate(2.0))) return false;
+		if (ac.world.unsureForSim(feet.inflate(0.5)) || ac.world.antiEspFakeIn(feet.inflate(0.1)) || AntiCheat.pistonNear(pl.level(), feet.inflate(2.0))) return false;
 		if (!pl.level().getEntities(pl, feet.inflate(2.0), e -> !e.isSpectator() && dev.wardenworks.anticheat.platform.V.collides(e, pl)).isEmpty()) return false;
 		// through our copy, so it counts the blocks the client was sent (fake stone from Anti-ESP is solid to it)
 		return sim != null ? pl.level().noCollision(sim, feet) : pl.level().noCollision(pl, feet);

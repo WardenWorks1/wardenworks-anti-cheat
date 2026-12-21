@@ -249,10 +249,19 @@ public final class Combat {
 
 	private double lastRange = 3;
 
+	/**
+	 * Where it may hit from: the server's spot, and the spot the client last sent when that's somewhere else (after a
+	 * teleport Spigot and Paper drop one move without saying so, and the server has the player a tick behind).
+	 */
 	private Vec3[] eyes(ServerPlayer p) {
 		double x = p.getX(), y = p.getY(), z = p.getZ();
 		double a = p.getEyeHeight(Pose.STANDING), b = p.getEyeHeight(Pose.CROUCHING), c = p.getEyeHeight(), d = lastEye == 0 ? c : lastEye;
-		return new Vec3[] {new Vec3(x, y + a, z), new Vec3(x, y + b, z), new Vec3(x, y + c, z), new Vec3(x, y + d, z)};
+		Vec3 own = ac.movement.lastSpot();
+		if (own == null || own.distanceToSqr(p.position()) < 1.0E-6) {
+			return new Vec3[] {new Vec3(x, y + a, z), new Vec3(x, y + b, z), new Vec3(x, y + c, z), new Vec3(x, y + d, z)};
+		}
+		return new Vec3[] {new Vec3(x, y + a, z), new Vec3(x, y + b, z), new Vec3(x, y + c, z), new Vec3(x, y + d, z),
+				new Vec3(own.x, own.y + a, own.z), new Vec3(own.x, own.y + b, own.z), new Vec3(own.x, own.y + c, own.z), new Vec3(own.x, own.y + d, own.z)};
 	}
 
 	static double distance(Vec3 eye, AABB box) {
@@ -389,25 +398,41 @@ public final class Combat {
 	}
 
 	/**
-	 * No straight line from any eye reaches any part of the box within range without going well into a solid block
-	 * the client surely has. Checks a 4x4x4 grid of points through the box, so a gap has to be smaller than a
-	 * quarter of the mob to be missed, and a corner only counts as in the way when the line goes 0.05 into it.
+	 * No straight line from any eye reaches the box within range without going well into a solid block the client
+	 * surely has. Lines go toward the nearest spot of the box and a 4x4x4 grid of points through it, so a gap has to
+	 * be smaller than a quarter of the mob to be missed. Like the client's pick, a line only has to get to where it
+	 * enters the box: blocks inside the hitbox don't count (a crystal's box reaches half a block into its
+	 * neighbours), and a line that gets in within reach counts even when the point it aims at is past reach (a hit at
+	 * max reach had every inner point too far and was flagged behind a wall with no wall at all). A corner only counts
+	 * as in the way when the line goes 0.05 into it.
 	 */
 	private boolean hidden(Vec3[] eyes, AABB box, double range) {
+		Vec3 c = box.getCenter();
 		for (Vec3 eye : eyes) {
+			if (box.contains(eye)) return false;
+			Vec3 near = new Vec3(Mth.clamp(eye.x, box.minX, box.maxX), Mth.clamp(eye.y, box.minY, box.maxY), Mth.clamp(eye.z, box.minZ, box.maxZ));
+			if (reaches(eye, near.add(c.subtract(near).scale(0.01)), box, range)) return false;
 			for (int i = 0; i < 4; i++)
 				for (int j = 0; j < 4; j++)
 					for (int k = 0; k < 4; k++) {
 						Vec3 pt = new Vec3(Mth.lerp((i + 0.5) / 4, box.minX, box.maxX), Mth.lerp((j + 0.5) / 4, box.minY, box.maxY),
 								Mth.lerp((k + 0.5) / 4, box.minZ, box.maxZ));
-						Vec3 to = pt.subtract(eye);
-						double d = to.length();
-						if (d < 1e-3) return false;
-						if (d > range) continue;
-						if (!blocked(eye, to.scale(1 / d), d - EPS, null, 0.05)) return false;
+						if (reaches(eye, pt, box, range)) return false;
 					}
 		}
 		return true;
+	}
+
+	/** The line from the eye toward a point in the box gets into the box within range, with no block in the way. */
+	private boolean reaches(Vec3 eye, Vec3 pt, AABB box, double range) {
+		Vec3 to = pt.subtract(eye);
+		double d = to.length();
+		if (d < 1e-3) return true;
+		Vec3 dir = to.scale(1 / d);
+		double t = entry(eye, dir, box, d + 1e-6);
+		if (t < 0) t = d;
+		if (t > range) return false;
+		return !blocked(eye, dir, t - EPS, null, 0.05);
 	}
 
 	/**

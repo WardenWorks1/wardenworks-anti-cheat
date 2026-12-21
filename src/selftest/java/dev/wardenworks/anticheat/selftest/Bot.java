@@ -847,6 +847,48 @@ final class Bot {
 		swing();
 	}
 
+	/** Right click on what the crosshair is on, as the client picked it. */
+	void useOn(BlockHitResult hit) {
+		send(new ServerboundUseItemOnPacket(InteractionHand.MAIN_HAND, hit, ++seq));
+		swing();
+	}
+
+	/** The look direction for this yaw and pitch, with vanilla's own math (Entity.calculateViewVector). */
+	Vec3 look() {
+		float h = pitch * (float) (Math.PI / 180.0), i = -yaw * (float) (Math.PI / 180.0);
+		float j = Mth.cos(i), k = Mth.sin(i), l = Mth.cos(h), m = Mth.sin(h);
+		return new Vec3(k * l, -m, j * l);
+	}
+
+	/**
+	 * The block the crosshair is on (Minecraft.tick picks before the keys, from where the player is now, with the
+	 * rotation it will send this tick). Null if nothing is in reach or an entity is in front of it.
+	 */
+	@Nullable BlockHitResult pickBlock() {
+		SimPlayer s = body.p;
+		Vec3 eye = s.getEyePosition(), dir = look();
+		double range = player.blockInteractionRange();
+		BlockHitResult hit = level().clip(new net.minecraft.world.level.ClipContext(eye, eye.add(dir.scale(range)),
+				net.minecraft.world.level.ClipContext.Block.OUTLINE, net.minecraft.world.level.ClipContext.Fluid.NONE, s));
+		if (hit.getType() != net.minecraft.world.phys.HitResult.Type.BLOCK) return null;
+		double far = eye.distanceTo(hit.getLocation());
+		net.minecraft.world.phys.AABB around = new net.minecraft.world.phys.AABB(eye, eye.add(dir.scale(far))).inflate(1);
+		for (net.minecraft.world.entity.Entity e : level().getEntities(player, around, e -> !e.isSpectator() && e.isPickable())) {
+			var in = e.getBoundingBox().inflate(e.getPickRadius()).clip(eye, eye.add(dir.scale(far)));
+			if (in.isPresent()) return null;
+		}
+		return hit;
+	}
+
+	private int held;
+
+	/** A hotbar key: the slot packet goes out with the next click, and only when it changed. */
+	void hold(int slot) {
+		if (slot == held) return;
+		held = slot;
+		slot(slot);
+	}
+
 	/** A left click on a slot of the open menu. */
 	void click(int slot) {
 		if (menuId < 0) return;

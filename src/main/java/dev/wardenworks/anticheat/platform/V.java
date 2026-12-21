@@ -23,16 +23,35 @@ public final class V {
 		//#endif
 	}
 
-	/** The speed in a velocity packet. */
+	/** The speed in a velocity packet, as the client gets it. */
 	public static net.minecraft.world.phys.Vec3 motion(net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket m) {
 		//#if MC >= 26.1
-		return m.movement();
+		return lossy(m.movement());
 		//#elif MC >= 1.21.9
-		return m.getMovement();
+		return lossy(m.getMovement());
 		//#else
 		return new net.minecraft.world.phys.Vec3(m.getXa(), m.getYa(), m.getZa());
 		//#endif
 	}
+
+	//#if MC >= 1.21.9
+	/**
+	 * Since 1.21.9 the packet holds the exact speed but sends it squeezed (LpVec3, 15 bits a direction), so the client
+	 * gets it a little off. Knockback of 0.4 lands up to 0.00003 off each way, more for bigger ones; the prediction
+	 * used the exact one and drifted after every hit.
+	 */
+	private static net.minecraft.world.phys.Vec3 lossy(net.minecraft.world.phys.Vec3 v) {
+		io.netty.buffer.ByteBuf buf = io.netty.buffer.Unpooled.buffer(16);
+		try {
+			net.minecraft.network.LpVec3.write(buf, v);
+			return net.minecraft.network.LpVec3.read(buf);
+		} catch (RuntimeException e) {
+			return v;
+		} finally {
+			buf.release();
+		}
+	}
+	//#endif
 
 	/** The player's world (ServerPlayer.level() only says ServerLevel since 1.21.6). */
 	public static net.minecraft.server.level.ServerLevel level(net.minecraft.server.level.ServerPlayer p) {

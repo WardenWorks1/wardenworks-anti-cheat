@@ -133,12 +133,32 @@ public final class ClientWorld {
 	public static volatile boolean chunksUntracked;
 
 	public void ack(int sequence) {
+		// an answer to the old world's numbers, sent after the client started counting again
+		if (sequence > lastSeq && lastSeq >= 0) return;
 		ackSequence = Math.max(ackSequence, sequence);
 		ackStamp = stamp();
 	}
 
+	/** The newest sequence number the client used. */
+	private int lastSeq = -1;
+
+	/**
+	 * A packet with this sequence number came in. Each client world counts from 1 again (BlockStatePredictionHandler
+	 * is per ClientLevel), so after a portal every new change was "older" than the last answer from the old world and
+	 * got forgotten at once. Then a block the client placed and the server refused counted as surely gone, and
+	 * clicking it flagged Air Place.
+	 */
+	public void sequence(int sequence) {
+		if (sequence < lastSeq) {
+			ackSequence = -1;
+			ackStamp = -1;
+		}
+		lastSeq = sequence;
+	}
+
 	/** The client changed blocks around here itself, with this sequence number. */
 	public void predicting(BlockPos center, int sequence, int radius) {
+		sequence(sequence);
 		for (int dx = -radius; dx <= radius; dx++)
 			for (int dy = -radius; dy <= radius; dy++)
 				for (int dz = -radius; dz <= radius; dz++) predicted.put(BlockPos.asLong(center.getX() + dx, center.getY() + dy, center.getZ() + dz), sequence);
@@ -254,5 +274,166 @@ public final class ClientWorld {
 		} catch (Throwable t) {
 			return false;
 		}
+	}
+
+	// ------------------------------------------------------------ Anti-ESP's fake fill, for clicks only
+
+	private static Object espLock;
+	private static java.lang.reflect.Method espExisting;
+	private static java.lang.reflect.Field espCaves, espCovered, espPending;
+	private static boolean espTried, espBroken;
+
+	/**
+	 * Anti-ESP sends hidden cave blocks as stone (deepslate, netherrack, end stone) until the player can see them, and
+	 * it shows them a moment after they come into view. A click on that stone is a click on air or water on the
+	 * server, which flagged Air Place and Liquid Interact. True while Anti-ESP still has fill there for this player,
+	 * or has the real block queued but not sent. Read from Anti-ESP's own state; with another version that doesn't
+	 * have it, this stays off.
+	 */
+	public static boolean antiEspFakes(ServerPlayer p, BlockPos pos) {
+		if (espBroken || !antiEspHolds() || !espInit()) return false;
+		try {
+			long key = espChunk(pos.getX() >> 4, pos.getZ() >> 4);
+			int s = (pos.getY() >> 4) - (p.level().getMinY() >> 4);
+			int i = espIndex(pos.getX(), pos.getY(), pos.getZ());
+			synchronized (espLock) {
+				Object v = espExisting.invoke(null, p.getUUID());
+				if (v == null) return false;
+				Object view = espCaves.get(v);
+				return espBit(espCovered.get(view), key, s, i) || espBit(espPending.get(view), key, s, i);
+			}
+		} catch (Throwable t) {
+			espBroken = true;
+			return false;
+		}
+	}
+
+	/** Links up with Anti-ESP right after the server started, so the log says at once if it worked. */
+	public static void linkAntiEsp() {
+		try {
+			if (org.bukkit.Bukkit.getPluginManager().isPluginEnabled("WardenWorksAntiESP")) espInit();
+		} catch (Throwable t) {
+			// nothing to link
+		}
+	}
+
+	private static boolean espInit() {
+		if (espTried) return espExisting != null;
+		espTried = true;
+		try {
+			ClassLoader cl = org.bukkit.Bukkit.getPluginManager().getPlugin("WardenWorksAntiESP").getClass().getClassLoader();
+			Class<?> ae = Class.forName("dev.wardenworks.antiesp.core.AntiEsp", false, cl);
+			Object lock = ae.getField("LOCK").get(null);
+			java.lang.reflect.Method existing = ae.getMethod("existing", java.util.UUID.class);
+			java.lang.reflect.Field caves = Class.forName("dev.wardenworks.antiesp.core.Viewer", false, cl).getDeclaredField("caves");
+			caves.setAccessible(true);
+			Class<?> view = Class.forName("dev.wardenworks.antiesp.core.CaveView", false, cl);
+			java.lang.reflect.Field covered = view.getDeclaredField("covered"), pending = view.getDeclaredField("pending");
+			covered.setAccessible(true);
+			pending.setAccessible(true);
+			espLock = lock;
+			espCaves = caves;
+			espCovered = covered;
+			espPending = pending;
+			espExisting = existing;
+			dev.wardenworks.anticheat.core.AntiCheat.LOG.info("Anti-ESP found: its fake stone counts for clicks and movement.");
+			return true;
+		} catch (Throwable t) {
+			espBroken = true;
+			dev.wardenworks.anticheat.core.AntiCheat.LOG.info("Anti-ESP found, but this version doesn't share its hidden blocks ({}).", t.toString());
+			return false;
+		}
+	}
+
+	/** Anti-ESP's Keys.chunk. */
+	private static long espChunk(int cx, int cz) {
+		return (cx & 0xFFFFFFFFL) | ((long) cz & 0xFFFFFFFFL) << 32;
+	}
+
+	/** Anti-ESP's Bits.index. */
+	private static int espIndex(int x, int y, int z) {
+		return (y & 15) << 8 | (z & 15) << 4 | (x & 15);
+	}
+
+	/** This player's fake fill around them (covered or queued), per chunk, per section; taken once a server tick. */
+	private final it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<long[][]> espNear = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
+	private long espNearTick = Long.MIN_VALUE;
+	private int espMinSection;
+
+	/**
+	 * Is any block touching this box one Anti-ESP still shows this player as fake stone (or is about to show for
+	 * real)? The client stands on that stone and bumps into it while the server has air there: knocked into a cave,
+	 * or a crystal blowing the ground open over one, flagged No Fall and Air Stop. Such blocks count as unsure.
+	 */
+	public boolean antiEspFakeIn(AABB box) {
+		if (espBroken || !antiEspHolds() || !espInit()) return false;
+		long now = dev.wardenworks.anticheat.core.AntiCheat.serverTicks;
+		if (espNearTick != now) {
+			espNearTick = now;
+			espSnapshot();
+		}
+		if (espNear.isEmpty()) return false;
+		int x0 = (int) Math.floor(box.minX), y0 = (int) Math.floor(box.minY), z0 = (int) Math.floor(box.minZ);
+		int x1 = (int) Math.floor(box.maxX), y1 = (int) Math.floor(box.maxY), z1 = (int) Math.floor(box.maxZ);
+		if ((long) (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 4096) return false;
+		for (int x = x0; x <= x1; x++)
+			for (int z = z0; z <= z1; z++) {
+				long[][] c = espNear.get(espChunk(x >> 4, z >> 4));
+				if (c == null) continue;
+				for (int y = y0; y <= y1; y++) {
+					int s = (y >> 4) - espMinSection;
+					if (s < 0 || s >= c.length || c[s] == null) continue;
+					int i = espIndex(x, y, z);
+					if ((c[s][i >>> 6] & 1L << i) != 0) return true;
+				}
+			}
+		return false;
+	}
+
+	private void espSnapshot() {
+		espNear.clear();
+		ServerPlayer p = ac.player();
+		if (p == null) return;
+		espMinSection = p.level().getMinY() >> 4;
+		int cx = net.minecraft.util.Mth.floor(p.getX()) >> 4, cz = net.minecraft.util.Mth.floor(p.getZ()) >> 4;
+		try {
+			synchronized (espLock) {
+				Object v = espExisting.invoke(null, p.getUUID());
+				if (v == null) return;
+				Object view = espCaves.get(v);
+				if (!(espCovered.get(view) instanceof it.unimi.dsi.fastutil.longs.Long2ObjectMap<?> cov)) return;
+				Object pen = espPending.get(view);
+				it.unimi.dsi.fastutil.longs.Long2ObjectMap<?> queued = pen instanceof it.unimi.dsi.fastutil.longs.Long2ObjectMap<?> q ? q : null;
+				if (cov.isEmpty() && (queued == null || queued.isEmpty())) return;
+				for (int dx = -1; dx <= 1; dx++)
+					for (int dz = -1; dz <= 1; dz++) {
+						long k = espChunk(cx + dx, cz + dz);
+						long[][] a = cov.get(k) instanceof long[][] x ? x : null, b = queued != null && queued.get(k) instanceof long[][] y ? y : null;
+						if (a == null && b == null) continue;
+						int n = Math.max(a == null ? 0 : a.length, b == null ? 0 : b.length);
+						long[][] out = new long[n][];
+						for (int s = 0; s < n; s++) {
+							// covered sections are never changed in place; queued ones are, so those get copied
+							long[] u = a != null && s < a.length ? a[s] : null, w = b != null && s < b.length ? b[s] : null;
+							if (w == null) out[s] = u;
+							else {
+								long[] m = w.clone();
+								if (u != null) for (int j = 0; j < m.length && j < u.length; j++) m[j] |= u[j];
+								out[s] = m;
+							}
+						}
+						espNear.put(k, out);
+					}
+			}
+		} catch (Throwable t) {
+			espBroken = true;
+			espNear.clear();
+		}
+	}
+
+	private static boolean espBit(Object map, long key, int s, int i) {
+		if (!(map instanceof it.unimi.dsi.fastutil.longs.Long2ObjectMap<?> m) || !(m.get(key) instanceof long[][] c)) return false;
+		if (s < 0 || s >= c.length || c[s] == null) return false;
+		return (c[s][i >>> 6] & 1L << i) != 0;
 	}
 }

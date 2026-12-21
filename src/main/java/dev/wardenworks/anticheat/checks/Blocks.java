@@ -229,7 +229,7 @@ public final class Blocks {
 		String bad = reachAndFace(pos, hit.getDirection(), hit);
 		if (bad == null && !ac.world.unsure(pos) && level.isLoaded(pos)) {
 			BlockState s = level.getBlockState(pos);
-			if (s.getShape(level, pos, CollisionContext.of(pl)).isEmpty()) {
+			if (s.getShape(level, pos, CollisionContext.of(pl)).isEmpty() && !dev.wardenworks.anticheat.world.ClientWorld.antiEspFakes(pl, pos)) {
 				// the look ray goes through water and lava like air
 				bad = !s.getFluidState().isEmpty() && s.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock
 						? "clicked " + s.getBlock().getName().getString() + " (liquid interact)"
@@ -252,6 +252,7 @@ public final class Blocks {
 
 	/** Returns true to drop the packet. */
 	public boolean useItem(ServerboundUseItemPacket p) {
+		ac.world.sequence(p.getSequence());
 		if (useOrder("using an item") || ac.outOfOrder("use an item") || ac.inMenu("used an item")) {
 			ac.conn.ackBlockChangesUpTo(p.getSequence());
 			ac.player().containerMenu.sendAllDataToRemote();
@@ -322,17 +323,35 @@ public final class Blocks {
 
 	static Vec3[] Combat_eyes(ServerPlayer p) {
 		double x = p.getX(), y = p.getY(), z = p.getZ();
-		return new Vec3[] {new Vec3(x, y + p.getEyeHeight(Pose.STANDING), z), new Vec3(x, y + p.getEyeHeight(Pose.CROUCHING), z), new Vec3(x, y + p.getEyeHeight(), z)};
+		Vec3 stand = new Vec3(x, y + p.getEyeHeight(Pose.STANDING), z), crouch = new Vec3(x, y + p.getEyeHeight(Pose.CROUCHING), z), now = new Vec3(x, y + p.getEyeHeight(), z);
+		// The client picks with the pose it has, and the server works its own out a tick or so later. Standing and
+		// crouching are always there; swimming, crawling and gliding (eyes at 0.4) only when it could be in one.
+		if (!mayBeLow(p)) return new Vec3[] {stand, crouch, now};
+		return new Vec3[] {stand, crouch, now, new Vec3(x, y + p.getEyeHeight(Pose.SWIMMING), z)};
+	}
+
+	/** Could the client be swimming, crawling or gliding while the server doesn't know yet? */
+	private static boolean mayBeLow(ServerPlayer p) {
+		Pose pose = p.getPose();
+		if (pose != Pose.STANDING && pose != Pose.CROUCHING) return true;
+		if (p.isInWater() || p.isFallFlying() || p.isAutoSpinAttack()) return true;
+		if (p.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.CHEST).has(net.minecraft.core.component.DataComponents.GLIDER)) return true;
+		// a crawl space: no room to crouch
+		AABB b = p.getBoundingBox();
+		return !p.level().noCollision(p, new AABB(b.minX, b.minY, b.minZ, b.maxX, b.minY + 1.5, b.maxZ).deflate(1.0E-3));
 	}
 
 	/**
-	 * Where it may look from. Waiting for a teleport, the server keeps the old spot and ignores the moves, but the
-	 * client goes on from where it is until the teleport gets there: its own last spot counts too, however far (a
-	 * click out of reach of the server's spot does nothing in vanilla anyway).
+	 * Where it may look from: the server's spot, and the spot the client last sent when that's somewhere else.
+	 * Waiting for a teleport, the server keeps the old spot and ignores the moves, but the client goes on from where
+	 * it is until the teleport gets there (a click out of reach of the server's spot does nothing in vanilla anyway).
+	 * And after any teleport, Spigot and Paper throw away one later move without saying so (CraftBukkit's
+	 * justTeleported), so the server has the player a tick behind until the next one: a block placed in that tick
+	 * flagged Scaffold.
 	 */
 	private Vec3[] eyes(ServerPlayer p) {
 		Vec3[] e = Combat_eyes(p);
-		Vec3 own = ac.awaitingTeleport() ? ac.movement.lastSpot() : null;
+		Vec3 own = ac.movement.lastSpot();
 		if (own == null || own.distanceToSqr(p.position()) < 1.0E-6) return e;
 		double x = own.x, y = own.y, z = own.z;
 		return new Vec3[] {e[0], e[1], e[2], new Vec3(x, y + p.getEyeHeight(Pose.STANDING), z), new Vec3(x, y + p.getEyeHeight(Pose.CROUCHING), z), new Vec3(x, y + p.getEyeHeight(), z)};
@@ -452,7 +471,7 @@ public final class Blocks {
 			boolean anyClear = false, anyWall = false, anyMob = false;
 			String mob = null;
 			// a break: how far along the look the ray first gets into the block (the client picks no farther than its reach)
-			double nearest = Double.MAX_VALUE;
+			double nearest = Double.MAX_VALUE, missed = Double.MAX_VALUE;
 			for (Vec3 look : dirs) for (Vec3 eye : a.eyes) {
 				double t;
 				if (a.exact) {
@@ -461,7 +480,9 @@ public final class Blocks {
 					double along = to.dot(look);
 					if (along < -0.01) continue;
 					double off = to.subtract(look.scale(along)).length();
-					if (off > 0.01 + Combat.POS_SLACK) continue;
+					missed = Math.min(missed, off);
+					// a hair of slack for float and position rounding; a scaffold that doesn't aim misses by blocks
+					if (off > 0.03 + Combat.POS_SLACK) continue;
 					t = along;
 				} else {
 					t = Combat.entry(eye, look, new AABB(a.pos).inflate(Combat.POS_SLACK + Combat.EPS), a.range + 1);
@@ -491,7 +512,8 @@ public final class Blocks {
 			// creative reaches 5; right after a game mode change the client may not know yet
 			double reach = ac.mightBeCreative() ? Math.max(a.range, 5.0) : a.range;
 			if (!ok) {
-				if (ac.flag(a.exact ? Check.PLACE : Check.BREAK, a.exact ? "Scaffold" : "Nuker", 1, a.what + " that isn't where it looked")) {
+				String by = a.exact && missed < Double.MAX_VALUE ? String.format(Locale.ROOT, " (%.2f off its look)", missed) : "";
+				if (ac.flag(a.exact ? Check.PLACE : Check.BREAK, a.exact ? "Scaffold" : "Nuker", 1, a.what + " that isn't where it looked" + by)) {
 					lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
 				}
 			} else if (!a.exact && nearest > reach + Combat.POS_SLACK + Combat.EPS) {
