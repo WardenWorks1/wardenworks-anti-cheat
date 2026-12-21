@@ -50,8 +50,6 @@ public final class Combat {
 	private double oldRange = 3;
 	private int rangeStamp = -1;
 	private double lastEye;
-	/** The server says the player has been using an item since this client tick, and the client surely still is. */
-	private long usingSince = -1;
 
 	public Combat(AcPlayer ac) {
 		this.ac = ac;
@@ -151,8 +149,7 @@ public final class Combat {
 		drop |= locked();
 		if (target instanceof EnderDragonPart) return drop;
 
-		boolean busy = usingSince >= 0 && usingSince < ac.clientTicks && player.isUsingItem() && !ac.movement.useMaybeDropped();
-		if (busy) drop |= cancel(Check.BUSY, player.getUseItem().is(net.minecraft.world.item.Items.SHIELD) ? "Auto Block" : "Hit While Using", 1, "hit while using " + player.getUseItem().getHoverName().getString());
+		if (ac.movement.surelyUsing()) drop |= cancel(Check.BUSY, player.getUseItem().is(net.minecraft.world.item.Items.SHIELD) ? "Auto Block" : "Hit While Using", 1, "hit while using " + player.getUseItem().getHoverName().getString());
 
 		if (ac.awaitingTeleport() || ac.movement.following()) return drop;
 		AABB box = ac.entities.possibleBox(target);
@@ -376,17 +373,6 @@ public final class Combat {
 			lowTick = ac.clientTicks;
 		}
 		lastRange = p.getAttributeValue(Attributes.ENTITY_INTERACTION_RANGE);
-		if (!p.isUsingItem()) usingSince = -1;
-	}
-
-	/** After vanilla handled a use-item packet: did it start using? */
-	public void afterUse() {
-		if (usingSince < 0 && ac.player().isUsingItem()) usingSince = ac.clientTicks;
-	}
-
-	/** The client let go of the use key, or we told it to stop: from here it might not be using. */
-	public void stoppedUsing() {
-		usingSince = -1;
 	}
 
 	/** Same as Entity.calculateViewVector. */

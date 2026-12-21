@@ -193,7 +193,6 @@ public final class Blocks {
 				return false;
 			}
 			case RELEASE_USE_ITEM -> {
-				ac.combat.stoppedUsing();
 				ac.movement.released();
 				ac.outOfOrder("let go of an item");
 				boolean drop = ac.keyAction("letting go of an item");
