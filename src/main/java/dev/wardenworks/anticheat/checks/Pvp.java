@@ -51,7 +51,8 @@ import org.jetbrains.annotations.Nullable;
  * the action came from a packet handler: a cheat that reacts the moment a crystal spawns or a totem pops. Crystal
  * spawns and totem pops get a ping right after them (see NetHandler), so that answer comes right away.
  * <p>
- * Every flag here also refuses the player's hits, entity and block clicks, item uses and hand swaps for 5 seconds.
+ * The bad packet itself always gets refused when we know in time. Doing it again (or the first time, when it already
+ * went through) also refuses the player's hits, entity and block clicks, item uses and hand swaps for a while.
  */
 public final class Pvp {
 	private record Suspect(int ping, boolean crystal, String detail) {
@@ -70,8 +71,8 @@ public final class Pvp {
 	private @Nullable String act;
 	private String actKind = "";
 	private boolean pongChecked;
-	/** Hits, clicks, uses and hand swaps are refused until this client tick. */
-	private long lockUntil;
+	/** Refuses hits, clicks, uses and hand swaps. */
+	private final Lock lock = new Lock();
 	/** Hits on entities whose spawn ping wasn't answered yet: flagged once it is, unless it got lost. */
 	private final ArrayList<Suspect> suspects = new ArrayList<>(2);
 
@@ -80,12 +81,12 @@ public final class Pvp {
 	}
 
 	private boolean locked() {
-		return ac.clientTicks < lockUntil && !ac.mightBeSpectator();
+		return lock.on(ac.clientTicks) && !ac.mightBeSpectator();
 	}
 
-	private void lock() {
-		lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
-		ac.combat.lock();
+	private void lock(int first) {
+		lock.add(ac.clientTicks, first);
+		ac.combat.lock(first);
 	}
 
 	/** Would a flag on this check be acted on (not off, silent or exempt)? */
@@ -100,7 +101,10 @@ public final class Pvp {
 		if (p instanceof ServerboundPongPacket) {
 			if (act == null || pongChecked) return;
 			pongChecked = true;
-			if (!ac.mightBeSpectator() && ac.flag(Check.ORDER, actKind, 1, "answered a ping right after " + act + " in the same tick, so that came from a packet handler, not the keys")) lock();
+			// A crystal hit, a totem or an anchor from a packet handler is a macro. Anything else might be some client mod.
+			if (!ac.mightBeSpectator() && ac.flag(Check.ORDER, actKind, 1, "answered a ping right after " + act + " in the same tick, so that came from a packet handler, not the keys")) {
+				lock(actKind.equals("Packet Order") ? Lock.SHORT : Lock.FULL);
+			}
 			return;
 		}
 		ServerPlayer pl = ac.player();
@@ -173,7 +177,7 @@ public final class Pvp {
 			if (bad != null) {
 				String kind = crystal != null || crystalBox != null ? "Auto Crystal" : blockAnchor ? "Anchor Macro" : "Multitask";
 				if (ac.flag(Check.ORDER, kind, 1, bad + ", but a tick only ever aims at one thing")) {
-					lock();
+					lock(0);
 					drop = true;
 				}
 			}
@@ -207,7 +211,7 @@ public final class Pvp {
 			suspects.remove(i--);
 			// a later answer went past it: it got lost or held back, so we can't tell when the client got the spawn
 			if (ac.lag.skipped(s.ping) || ac.mightBeSpectator()) continue;
-			if (ac.flag(Check.GHOST, s.crystal ? "Auto Crystal" : "Kill Aura", 1, s.detail)) lock();
+			if (ac.flag(Check.GHOST, s.crystal ? "Auto Crystal" : "Kill Aura", 1, s.detail)) lock(Lock.SHORT);
 		}
 	}
 
@@ -235,7 +239,7 @@ public final class Pvp {
 			blockAnchor = "Anchor Macro".equals(kind);
 		}
 		if (bad != null && ac.flag(Check.ORDER, kind, 1, bad + ", but a tick only ever aims at one thing")) {
-			lock();
+			lock(0);
 			return dropped || refuse(p);
 		}
 		if (locked()) return dropped || refuse(p);

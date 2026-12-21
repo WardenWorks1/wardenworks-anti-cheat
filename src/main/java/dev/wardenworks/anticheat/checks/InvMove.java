@@ -30,7 +30,7 @@ import net.minecraft.world.item.equipment.Equippable;
  * the screen is its last one until the screen closes, and the close packet comes before any turn. So turning right
  * through a click (a turn at most a tick before it and two after it, with no close) means no screen was open: nobody
  * opens, clicks and closes a screen that fast. Same tick: the clicks get undone. Later: the player's clicks get
- * refused for the next 5 seconds.
+ * refused for a while (see Lock).
  * <p>
  * A slower turn after clicks with no close isn't flagged: some client mods never send the close (seen on a live
  * server: 92 clicks, 0 closes, menus closed on screen all the same). It just counts as the close.
@@ -88,7 +88,7 @@ public final class InvMove {
 		if (p.clickType() == ClickType.THROW || p.slotNum() == AbstractContainerMenu.SLOT_CLICKED_OUTSIDE || p.clickType() == ClickType.CLONE) canUndo = false;
 
 		g.clicked = true;
-		if (ac.clientTicks < lockUntil && !ac.mightBeSpectator()) {
+		if (lock.on(ac.clientTicks) && !ac.mightBeSpectator()) {
 			pl.containerMenu.sendAllDataToRemote();
 			return true;
 		}
@@ -171,8 +171,8 @@ public final class InvMove {
 	private long turnWaitUntil;
 	/** No turn counts until this client tick (just rode something or got teleported). */
 	private long quietUntil;
-	/** Clicks are refused until this client tick. */
-	private long lockUntil;
+	/** Refuses clicks. */
+	private final Lock lock = new Lock();
 	/** The client tick of the last real turn, and of the last click that came right after one. */
 	private long lastTurnTick = Long.MIN_VALUE / 2, turningClickTick = Long.MIN_VALUE / 2;
 
@@ -222,7 +222,7 @@ public final class InvMove {
 				|| !ac.clientLoaded) return;
 		open = false;
 		if (unflagged(openType) || !ac.flag(Check.INVENTORY, openType, 1, "turned right through moving items with no close in between, so no inventory was open")) return;
-		lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
+		lock.add(ac.clientTicks, Lock.SHORT);
 		// the snapshot is from this tick's first click: only good while it's still this tick
 		if (openTick == ac.clientTicks && ac.group.clickOpen) undo();
 		else ac.player().containerMenu.sendAllDataToRemote();

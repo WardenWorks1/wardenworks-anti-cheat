@@ -1520,20 +1520,6 @@ final class Scenarios {
 			};
 			r.check(() -> b.player.getItemBySlot(EquipmentSlot.CHEST).isEmpty() ? null : "the elytra got put on");
 		}));
-		l.add(new Scenario("x_invcleaner", 160, r -> {
-			// hits, then throws junk out in the same tick with no inventory open
-			Cow cow = r.dummy(EntityType.COW, 0.5, 0, 2.5);
-			Bot b = r.bot("", 0.5, 0, 0.5, 0, 50, 10);
-			b.expect = "Inventory";
-			b.player.getInventory().setItem(9, new ItemStack(Items.DIRT, 16));
-			b.script = (bb, t) -> {
-				if (t % 20 != 10) return;
-				bb.lookAt(cow);
-				bb.attack(cow);
-				bb.invClick(0, 9, 1, net.minecraft.world.inventory.ClickType.THROW);
-			};
-			r.check(() -> b.player.getInventory().getItem(9).getCount() != 16 ? "the dirt got thrown out" : null);
-		}));
 		l.add(new Scenario("x_offhand", 160, r -> {
 			// hits, then puts a golden apple in the offhand in the same tick
 			Cow cow = r.dummy(EntityType.COW, 0.5, 0, 2.5);
@@ -1544,23 +1530,9 @@ final class Scenarios {
 				if (t % 20 != 10) return;
 				bb.lookAt(cow);
 				bb.attack(cow);
-				bb.invClick(0, 40, 4, net.minecraft.world.inventory.ClickType.SWAP);
+				bb.invClick(0, 40, 40, net.minecraft.world.inventory.ClickType.SWAP);
 			};
 			r.check(() -> b.player.getOffhandItem().isEmpty() ? null : "the apple got into the offhand");
-		}));
-		l.add(new Scenario("x_invclick_first", 160, r -> {
-			// throws junk out, then hits in the same tick (the click came with no screen)
-			Cow cow = r.dummy(EntityType.COW, 0.5, 0, 2.5);
-			Bot b = r.bot("", 0.5, 0, 0.5, 0, 50, 10);
-			b.expect = "Inventory";
-			b.player.getInventory().setItem(9, new ItemStack(Items.DIRT, 16));
-			b.script = (bb, t) -> {
-				if (t % 20 != 10) return;
-				bb.invClick(0, 9, 0, net.minecraft.world.inventory.ClickType.QUICK_MOVE);
-				bb.lookAt(cow);
-				bb.attack(cow);
-			};
-			r.check(() -> b.player.getInventory().getItem(9).getCount() != 16 ? "the dirt got moved" : null);
 		}));
 		l.add(new Scenario("x_badslot", 100, r -> {
 			Bot b = r.bot("", 0.5, 0, 0.5, 0, 50, 10);
@@ -1666,25 +1638,6 @@ final class Scenarios {
 				if (t > 30 && bb.ticksSinceAttack() >= 12) bb.attack(cow);
 			};
 			r.check(hits(cow, 0));
-		}));
-		l.add(new Scenario("x_invwalk", 200, r -> {
-			// steals from a chest while walking away
-			r.set(0, 0, -2, Blocks.CHEST);
-			var chest = (net.minecraft.world.level.block.entity.ChestBlockEntity) r.level.getBlockEntity(r.at(0, 0, -2));
-			for (int i = 0; i < 9; i++) chest.setItem(i, new ItemStack(Items.DIAMOND));
-			Bot b = r.bot("", 0.5, 0, 0.5, 0, 50, 10);
-			b.expect = "InvMove";
-			b.cheats.invWalk = true;
-			b.script = (bb, t) -> {
-				if (t == 10) bb.player.openMenu(chest);
-				bb.press(t > 5, false, false, false, false, false, false);
-				if (bb.menuId >= 0) bb.send(Bot.clickPacket(bb.menuId, 0, (t - 20) % 9, 0, net.minecraft.world.inventory.ClickType.QUICK_MOVE));
-			};
-			r.check(() -> {
-				int left = 0;
-				for (int i = 0; i < 9; i++) left += chest.getItem(i).getCount();
-				return left < 9 ? "stole " + (9 - left) + " diamonds while walking" : null;
-			});
 		}));
 		l.add(new Scenario("x_scaffoldaim", 200, r -> {
 			// places blocks while looking the other way

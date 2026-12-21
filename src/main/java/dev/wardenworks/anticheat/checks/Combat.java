@@ -32,22 +32,20 @@ import org.jetbrains.annotations.Nullable;
 /**
  * Hits. Reach, ghost, multi, order, busy and a second hit without a swing are known the moment the hit arrives and
  * get cancelled. Aim, wall and a hit with no swing at all are only known at the end of the tick, after the hit
- * landed, so they lock that player's hits: every hit gets cancelled until LOCK_TICKS have passed without another bad
- * one. Hits during the lock still get checked, so a cheat that keeps going never lands another hit.
+ * landed, so they lock that player's hits for a while (see Lock). Hits during the lock still get checked, so a cheat
+ * that keeps going never lands another hit.
  */
 public final class Combat {
 	/** Where the client's eye could be: its position is known to 0.0002 when it didn't send one. */
 	static final double POS_SLACK = 2.5e-4;
 	static final double EPS = 1e-3;
 
-	private record Hit(int target, AABB box, double range, Vec3[] eyes, String name, boolean walled) {
+	private record Hit(int target, AABB box, double range, Vec3[] eyes, String name, boolean walled, boolean acted) {
 	}
 
 	private final AcPlayer ac;
 	private final ArrayList<Hit> hits = new ArrayList<>(2);
-	/** Hits are cancelled until this client tick. Every bad hit pushes it out again. */
-	private long lockUntil;
-	static final int LOCK_TICKS = 100;
+	private final Lock lock = new Lock();
 	/** Entity reach before the last attribute change, kept until the client has the new one. */
 	private double oldRange = 3;
 	private int rangeStamp = -1;
@@ -184,9 +182,10 @@ public final class Combat {
 		}
 		// Behind walls from every eye, whichever way it looks: that needs no rotation, so it's stopped right away.
 		boolean walled = !player.isPassenger() && hidden(eyes, box, range + slack);
-		if (walled) drop |= cancel(Check.WALL, "Hit Through Wall", 1, "hit " + name(target) + " behind a wall");
+		boolean acted = walled && ac.flag(Check.WALL, "Hit Through Wall", 1, "hit " + name(target) + " behind a wall");
+		drop |= acted && AntiCheat.config.cancelBadHits;
 		// checked at the end of the tick even when it's dropped, so a lock keeps going while the cheat does
-		if (!player.isPassenger()) hits.add(new Hit(id, box, range, eyes, name(target), walled));
+		if (!player.isPassenger()) hits.add(new Hit(id, box, range, eyes, name(target), walled, acted));
 		return drop;
 	}
 
@@ -195,18 +194,22 @@ public final class Combat {
 		return ac.flag(c, type, weight, detail) && AntiCheat.config.cancelBadHits;
 	}
 
-	/** Flags a hit that already landed: the next hits get cancelled. */
+	/** Flags a hit that already landed: the next ones get cancelled. */
 	private void late(Check c, String type, double weight, String detail) {
-		if (ac.flag(c, type, weight, detail)) lockUntil = ac.clientTicks + LOCK_TICKS;
+		if (ac.flag(c, type, weight, detail)) lock(Lock.SHORT);
 	}
 
 	private boolean locked() {
-		return ac.clientTicks < lockUntil && AntiCheat.config.cancelBadHits;
+		return lock.on(ac.clientTicks) && AntiCheat.config.cancelBadHits;
 	}
 
-	/** A hit already went through that shouldn't have: the next ones get cancelled. */
+	/** A hit already went through that no vanilla client could do: the next ones get cancelled. */
 	public void lock() {
-		lockUntil = ac.clientTicks + LOCK_TICKS;
+		lock(Lock.FULL);
+	}
+
+	void lock(int first) {
+		lock.add(ac.clientTicks, first);
 	}
 
 	/** A hit or stab this tick had no swing after it. */
@@ -309,8 +312,8 @@ public final class Combat {
 				for (Vec3 d : dirs) for (Vec3 eye : h.eyes) near |= entry(eye, d, h.box.inflate(0.6), h.range + 0.6) >= 0;
 				late(Check.AIM, near ? "Hitboxes" : "Kill Aura", 1, String.format(Locale.ROOT, "hit %s but looked away from it (yaw %.1f, pitch %.1f)", h.name, yaw, pitch));
 			} else if (!clear) {
-				if (h.walled) lockUntil = ac.clientTicks + LOCK_TICKS;
-				else late(Check.WALL, "Hit Through Wall", 1, "hit " + h.name + " through a block");
+				if (h.acted) lock(Lock.SHORT);
+				else if (!h.walled) late(Check.WALL, "Hit Through Wall", 1, "hit " + h.name + " through a block");
 			}
 		}
 	}

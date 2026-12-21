@@ -23,8 +23,8 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 /**
  * Placing and breaking. Reach, wrong face, airplace, nuker and fast break are known when the packet arrives and get
  * cancelled (the client gets the real blocks back). Whether the look ray really hits the block needs this tick's
- * rotation, so it's only known after the click went through. Then every break and click gets refused until
- * Combat.LOCK_TICKS pass without another bad one, and they still get checked in the meantime.
+ * rotation, so it's only known after the click went through. Then every break and click gets refused for a while (see
+ * Lock), and they still get checked in the meantime.
  */
 public final class Blocks {
 	/** A click to check against the tick's rotation, with the walls that stood between the eyes and the block then. */
@@ -43,8 +43,8 @@ public final class Blocks {
 	private BlockPos digPos;
 	private long digStart;
 	private float digRate;
-	/** Breaking and clicking blocks is refused until this client tick. */
-	private long lockUntil;
+	/** Refuses breaking and clicking blocks. */
+	private final Lock lock = new Lock();
 	/** The block the client last started breaking and hasn't finished or stopped. */
 	private BlockPos startPos;
 	/**
@@ -113,7 +113,7 @@ public final class Blocks {
 				Vec3[] eyes = eyes(pl);
 				Aimed aim = new Aimed(pos, Vec3.atCenterOf(pos), false, eyes, pl.blockInteractionRange(), "started breaking", walls(eyes, pos), false);
 				aimed.add(aim);
-				if (ac.clientTicks < lockUntil) return refuse(pos, p.getSequence(), null);
+				if (locked()) return refuse(pos, p.getSequence(), null);
 				// A block that breaks right away would be gone before this tick's rotation comes (it's sent after the
 				// keys). So it waits for it: a few ms, the same tick. Others only break on the finish, checked by then.
 				BlockState st = pl.level().getBlockState(pos);
@@ -130,7 +130,7 @@ public final class Blocks {
 				boolean again = g.stoppedDigging;
 				g.stoppedDigging = true;
 				g.pastDrop = "breaking a block";
-				if (ac.keyAction("breaking a block") || ac.outOfOrder("finish breaking") || ac.inMenu("broke a block") || ac.clientTicks < lockUntil) {
+				if (ac.keyAction("breaking a block") || ac.outOfOrder("finish breaking") || ac.inMenu("broke a block") || locked()) {
 					return refuse(pos, p.getSequence(), null);
 				}
 				// The client only finishes the block it started, or a spot it remembers once it dug it again from 0.
@@ -257,10 +257,18 @@ public final class Blocks {
 		boolean walled = !pl.isPassenger() && behindWall(eyes, hit.getLocation(), walls);
 		aimed.add(new Aimed(pos, hit.getLocation(), true, eyes, pl.blockInteractionRange(), "clicked a block", walls, walled));
 		if (walled && ac.flag(Check.WALL, "Ghost Hand", 1, "clicked a block through a wall")) {
-			lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
+			lock();
 			return refuse(pos, p.getSequence(), hit.getDirection());
 		}
-		return ac.clientTicks < lockUntil && refuse(pos, p.getSequence(), hit.getDirection());
+		return locked() && refuse(pos, p.getSequence(), hit.getDirection());
+	}
+
+	private boolean locked() {
+		return lock.on(ac.clientTicks);
+	}
+
+	private void lock() {
+		lock.add(ac.clientTicks, Lock.SHORT);
 	}
 
 	/** Returns true to drop the packet. */
@@ -526,7 +534,7 @@ public final class Blocks {
 		pending = null;
 		boolean heldOk = true;
 		for (Aimed a : aimed) {
-			long lockBefore = lockUntil;
+			boolean bad = false;
 			// only geometry: the clicked spot (or block) has to be on the look ray, whatever block the client sees
 			boolean ok = false;
 			// for every eye the ray works from: is a wall or a mob in front of the block?
@@ -575,26 +583,21 @@ public final class Blocks {
 			double reach = ac.mightBeCreative() ? Math.max(a.range, 5.0) : a.range;
 			if (!ok) {
 				String by = a.exact && missed < Double.MAX_VALUE ? String.format(Locale.ROOT, " (%.2f off its look)", missed) : "";
-				if (ac.flag(a.exact ? Check.PLACE : Check.BREAK, a.exact ? "Scaffold" : "Nuker", 1, a.what + " that isn't where it looked" + by)) {
-					lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
-				}
+				bad = ac.flag(a.exact ? Check.PLACE : Check.BREAK, a.exact ? "Scaffold" : "Nuker", 1, a.what + " that isn't where it looked" + by);
 			} else if (!a.exact && nearest > reach + Combat.POS_SLACK + Combat.EPS) {
-				if (ac.flag(Check.BREAK, "Block Reach", 1, String.format(Locale.ROOT, "%s %.2f blocks away along its look, max %.2f", a.what, nearest, reach))) {
-					lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
-				}
+				bad = ac.flag(Check.BREAK, "Block Reach", 1, String.format(Locale.ROOT, "%s %.2f blocks away along its look, max %.2f", a.what, nearest, reach));
 			} else if (!anyClear && anyWall && !anyMob) {
-				if (a.walled) lockUntil = Math.max(lockUntil, ac.clientTicks + Combat.LOCK_TICKS);
-				else if (ac.flag(Check.WALL, "Ghost Hand", 1, a.what + " through a wall")) lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
+				// a walled one was flagged and refused when it came
+				bad = !a.walled && ac.flag(Check.WALL, "Ghost Hand", 1, a.what + " through a wall");
 			} else if (!anyClear && anyMob) {
-				if (ac.flag(Check.WALL, a.exact ? "No Entity Trace" : "No Mining Trace", 1, a.what + " through " + mob + " in front of it")) {
-					lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
-				}
+				bad = ac.flag(Check.WALL, a.exact ? "No Entity Trace" : "No Mining Trace", 1, a.what + " through " + mob + " in front of it");
 			}
-			if (held != null && a == held.aim && lockUntil != lockBefore) heldOk = false;
+			if (bad) lock();
+			if (bad && held != null && a == held.aim) heldOk = false;
 		}
 		aimed.clear();
 		if (held != null) {
-			if (heldOk && ac.clientTicks >= lockUntil) breakNow(held);
+			if (heldOk && !locked()) breakNow(held);
 			else refuse(held.pos, held.seq, null);
 		}
 	}
