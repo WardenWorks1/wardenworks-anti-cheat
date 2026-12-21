@@ -121,7 +121,12 @@ public final class Pvp {
 				}
 				case SWAP_ITEM_WITH_OFFHAND -> acted("swapping hands", pl.getMainHandItem().is(Items.TOTEM_OF_UNDYING) || pl.getOffhandItem().is(Items.TOTEM_OF_UNDYING) ? "Auto Totem" : null);
 				case RELEASE_USE_ITEM -> acted("letting go of an item", null);
-				default -> acted("digging", null);
+				case START_DESTROY_BLOCK, STOP_DESTROY_BLOCK -> acted("digging", null);
+				// Stopping a dig gets a cheat nothing, and some client mods stop it between ticks (seen on a live server).
+				case ABORT_DESTROY_BLOCK -> {
+				}
+				// a spear stab (1.21.11)
+				default -> acted("a stab", null);
 			}
 		} else if (p instanceof ServerboundSetCarriedItemPacket s) {
 			int slot = s.getSlot();
