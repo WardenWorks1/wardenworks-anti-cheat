@@ -1147,6 +1147,7 @@ public final class Movement {
 			history.add(pred);
 			if (history.size() > 10) history.poll();
 		}
+		if (!drop) fluidBump(s, before);
 		advantage = Math.max(0, advantage - DECAY);
 		if (advantage == 0) ghostOn = false;
 		if (warmup > 1 || warmup == 1 && ac.lag.has(resetStamp)) warmup--;
@@ -1251,15 +1252,26 @@ public final class Movement {
 		if (!f.isEmpty() && m.getY() + f.getHeight(level, m) > eye) r |= 2;
 		return r;
 	}
-	/** At this spot: in water or lava, a block right beside it, and room above with no fluid (the wall climb boost). */
-	private static boolean fluidClimb(SimPlayer s, Vec3 at) {
-		if ((fluidAt(s, at) & 1) == 0) return false;
-		var level = s.level();
-		AABB box = s.getBoundingBox().move(at.subtract(s.position()));
-		AABB side = new AABB(box.minX - 0.02, box.minY + 0.01, box.minZ - 0.02, box.maxX + 0.02, box.maxY - 0.01, box.maxZ + 0.02);
-		if (level.noCollision(s, side)) return false;
-		AABB up = box.move(0, 0.6, 0).deflate(0.01);
-		return level.noCollision(s, up) && !level.containsAnyLiquid(up);
+
+	/**
+	 * In water or lava, running into a wall with room above sets the up speed to 0.3 (LivingEntity.jumpOutOfFluid).
+	 * Someone pushing you a hair closer to the wall or away from it than our copy thinks decides that, and then the
+	 * next tick is 0.3 off (flagged Jesus). The client says if it ran into one, so our copy goes with that: only next to
+	 * a real wall, and from there it's vanilla's own climb.
+	 */
+	private void fluidBump(SimPlayer s, Vec3 before) {
+		if (s.horizontalCollision == saysWall || !s.isInWater() && !s.isInLava() || s.getAbilities().flying || s.isFallFlying()) return;
+		Vec3 v = s.getDeltaMovement();
+		AABB box = s.getBoundingBox();
+		if (saysWall) {
+			AABB side = new AABB(box.minX - 0.02, box.minY + 0.01, box.minZ - 0.02, box.maxX + 0.02, box.maxY - 0.01, box.maxZ + 0.02);
+			if (s.level().noCollision(s, side)) return;
+			AABB up = box.move(v.x, v.y + 0.6F - s.getY() + before.y, v.z);
+			if (s.level().noCollision(s, up) && !s.level().containsAnyLiquid(up)) s.setDeltaMovement(v.x, 0.3F, v.z);
+		} else if (v.y == 0.3F && s.isInWater()) {
+			double y = s.verticalCollision ? 0 : s.wanted.y * 0.8F;
+			s.setDeltaMovement(s.getFluidFallingAdjustedMovement(s.gravity(), s.wanted.y <= 0, new Vec3(v.x, y, v.z)));
+		}
 	}
 
 	/** How much less far than we think the client may walk each tick, on the ground with nothing pushing it. */
@@ -1347,13 +1359,6 @@ public final class Movement {
 				off = d.length();
 			}
 		}
-		// Climbing out of water or lava at a wall: vanilla sets the up speed to 0.3 when it bumps a wall with room above
-		// (LivingEntity.travel), and it goes up 0.3 the next tick (0.34 with jump). Our copy misses the bump when its
-		// sideways guess stops a hair short of the wall. Only next to a real wall, so floating in open water gets none.
-		if (claimed != null && sim != null && d.y > 0 && at.y - before.y > 0.29 && at.y - before.y < 0.345 && fluidClimb(sim, before)) {
-			d = new Vec3(d.x, 0, d.z);
-			off = d.length();
-		}
 		// Walking a hair less far than we think, on the ground with nothing pushing: a little room each tick. Going
 		// slower gets a cheat nothing, and stopping at an edge (safe walk) gets no room. Misses of 0.04 flagged Movement.
 		if (claimed != null && allowSide <= 0 && sim != null && sim.onGround() && !sim.isInWater() && !sim.isInLava() && !sim.isFallFlying()) {
@@ -1433,7 +1438,9 @@ public final class Movement {
 		}
 		// Standing on something it can't be going up (only a bounce off slime or a bed does that). A move that came
 		// in under the allowance, like a block-high step, mustn't turn into upward speed for the next ticks.
-		if (under && sim.getDeltaMovement().y > 0 && !bouncy(sim)) {
+		// (Running into a wall in water or lava does that too, see fluidBump.)
+		boolean bump = saysWall && sim.horizontalCollision && sim.getDeltaMovement().y == 0.3F && (sim.isInWater() || sim.isInLava());
+		if (under && sim.getDeltaMovement().y > 0 && !bump && !bouncy(sim)) {
 			Vec3 w = sim.getDeltaMovement();
 			sim.setDeltaMovement(w.x, -sim.gravity() * 0.98, w.z);
 		}

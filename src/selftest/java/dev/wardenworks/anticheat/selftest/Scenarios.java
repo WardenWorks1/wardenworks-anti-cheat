@@ -514,6 +514,21 @@ final class Scenarios {
 				bb.yaw = t % 140 < 70 ? 0 : 180;
 			};
 		}));
+		l.add(new Scenario("shallow_shove", 400, r -> {
+			// three players shoving each other around in a tiny shallow pool: running into its wall lifts you 0.3, and a
+			// shove decides if you ran into it
+			r.fill(-1, -1, -1, 3, 1, 3, Blocks.STONE);
+			r.fill(0, 0, 0, 2, 1, 2, Blocks.AIR);
+			r.fill(0, -1, 0, 2, -1, 2, Blocks.STONE_SLAB.defaultBlockState().setValue(net.minecraft.world.level.block.SlabBlock.WATERLOGGED, true));
+			Bot[] all = {r.bot("a", 0.5, -0.5, 0.5, 0, 50, 10), r.bot("b", 2.5, -0.5, 0.5, 90, 90, 20), r.bot("c", 1.5, -0.5, 2.5, 180, 140, 30)};
+			for (int i = 0; i < 3; i++) {
+				Bot.Script w = wander(r, 60 + i);
+				all[i].script = (bb, t) -> {
+					w.tick(bb, t);
+					for (Bot o : all) if (o != bb) shovedBy(bb, o);
+				};
+			}
+		}));
 		l.add(new Scenario("wall_sprint", 200, r -> {
 			// sprinting into a wall stops the sprint
 			r.fill(-3, 0, 4, 3, 2, 4, Blocks.STONE);
@@ -767,6 +782,26 @@ final class Scenarios {
 			b.script = (bb, t) -> {
 				bb.press(true, false, false, false, false, false, false);
 				bb.yaw = t % 120 < 60 ? 0 : 180;
+			};
+			double top = r.o.getY() + 4;
+			b.cheats.afterTick = bb -> {
+				SimPlayer s = bb.body.p;
+				if (s.isInWater() && s.getY() < top) {
+					s.setPos(s.getX(), top, s.getZ());
+					s.setDeltaMovement(s.getDeltaMovement().multiply(1, 0, 1));
+				}
+			};
+			r.check(far(b, 8));
+		}));
+		l.add(new Scenario("x_jesus_wall", 200, r -> {
+			// walks on the water right along a wall, brushing it
+			pool(r, Blocks.WATER.defaultBlockState());
+			r.fill(6, 4, -6, 6, 6, 6, Blocks.STONE);
+			Bot b = r.bot("", 5.7, 4, -5.5, 0, 60, 15);
+			b.expect = "Fly|Movement";
+			b.script = (bb, t) -> {
+				bb.press(true, false, false, false, false, false, false);
+				bb.yaw = t % 120 < 60 ? -10 : 190;
 			};
 			double top = r.o.getY() + 4;
 			b.cheats.afterTick = bb -> {
@@ -2007,6 +2042,18 @@ final class Scenarios {
 	}
 
 	// ------------------------------------------------------------ building blocks for scenarios
+
+	/** Entity.push from another player where this client sees it: once from its tick, once from ours. */
+	private static void shovedBy(Bot b, Bot other) {
+		Vec3 at = b.seenAt(other.player);
+		SimPlayer s = b.body.p;
+		if (at == null || !other.player.getBoundingBox().move(at.subtract(other.player.position())).intersects(s.getBoundingBox())) return;
+		double x = s.getX() - at.x, z = s.getZ() - at.z, f = Math.max(Math.abs(x), Math.abs(z));
+		if (f < 0.01) return;
+		f = Math.sqrt(f);
+		double k = 2 * 0.05 * Math.min(1, 1 / f) / f;
+		s.setDeltaMovement(s.getDeltaMovement().add(x * k, 0, z * k));
+	}
 
 	/** Crystals going off next to a player who walks between dirt pillars, up to 3 at once. hide: see dugOut. */
 	private static void crater(Run r, int ping, int jitter, int hide, long seed) {
