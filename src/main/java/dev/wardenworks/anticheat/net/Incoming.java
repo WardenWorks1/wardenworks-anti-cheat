@@ -6,7 +6,6 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.common.ServerboundPongPacket;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
-import net.minecraft.network.protocol.game.ServerboundCommandSuggestionPacket;
 import net.minecraft.network.protocol.game.ServerboundContainerClickPacket;
 import net.minecraft.network.protocol.game.ServerboundInteractPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
@@ -88,7 +87,6 @@ public final class Incoming {
 					ac.invMove.closed();
 					yield false;
 				}
-				case ServerboundCommandSuggestionPacket p -> ac.tabComplete();
 				case ServerboundAcceptTeleportationPacket p -> {
 					ac.acceptTeleport(p.getId());
 					yield false;

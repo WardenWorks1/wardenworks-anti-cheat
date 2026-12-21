@@ -166,7 +166,7 @@ public final class AcPlayer {
 	// ------------------------------------------------------------ misc
 	private final ArrayDeque<String> recent = new ArrayDeque<>();
 	public final List<UUID> debugWatchers = new ArrayList<>(1);
-	private boolean bypass;
+	private volatile boolean bypass;
 	private long bypassCheckedAt;
 	private final long joinedAt = System.currentTimeMillis();
 	/** Why this player isn't checked at all (fake player, Bedrock, other version), or null. */
@@ -280,9 +280,16 @@ public final class AcPlayer {
 			case ServerboundPlayerCommandPacket c -> " " + c.getAction().name().toLowerCase(Locale.ROOT);
 			case net.minecraft.network.protocol.game.ServerboundPlayerActionPacket a ->
 					" " + a.getAction().name().toLowerCase(Locale.ROOT) + " " + a.getPos().toShortString() + " #" + a.getSequence();
+			case net.minecraft.network.protocol.game.ServerboundUseItemOnPacket u -> {
+				var h = u.getHitResult();
+				yield (u.getHand() == net.minecraft.world.InteractionHand.OFF_HAND ? " offhand " : " ") + h.getBlockPos().toShortString() + " " + h.getDirection().getName()
+						+ String.format(Locale.ROOT, " at %.3f %.3f %.3f #%d", h.getLocation().x, h.getLocation().y, h.getLocation().z, u.getSequence());
+			}
+			case net.minecraft.network.protocol.game.ServerboundUseItemPacket u -> (u.getHand() == net.minecraft.world.InteractionHand.OFF_HAND ? " offhand" : "") + " #" + u.getSequence();
+			case net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket s -> " " + s.getSlot() + " " + (s.getSlot() >= 0 && s.getSlot() < 9 ? conn.player.getInventory().getItem(s.getSlot()).getItem() : "");
 			case net.minecraft.network.protocol.game.ServerboundPlayerInputPacket i -> " " + Movement.keys(i.input()).trim();
 			case ServerboundMovePlayerPacket m when m.hasPosition() ->
-					String.format(Locale.ROOT, " %.4f %.4f %.4f%s%s%s", m.getX(0), m.getY(0), m.getZ(0), m.hasRotation() ? String.format(Locale.ROOT, " yaw %.1f", m.getYRot(0)) : "",
+					String.format(Locale.ROOT, " %.4f %.4f %.4f%s%s%s", m.getX(0), m.getY(0), m.getZ(0), m.hasRotation() ? String.format(Locale.ROOT, " yaw %.2f pitch %.2f", m.getYRot(0), m.getXRot(0)) : "",
 							m.isOnGround() ? " ground" : "", m.horizontalCollision() ? " wall" : "");
 			case ServerboundMovePlayerPacket m when m.hasRotation() -> String.format(Locale.ROOT, " yaw %.2f pitch %.2f", m.getYRot(0), m.getXRot(0));
 			case net.minecraft.network.protocol.game.ServerboundContainerClickPacket c ->
@@ -736,7 +743,8 @@ public final class AcPlayer {
 			tabTokens--;
 			return false;
 		}
-		return !AntiCheat.config.silent && !exempt();
+		// This runs on the network thread, so no permission lookups here: whether they can bypass was looked up lately.
+		return !AntiCheat.config.silent && skipReason == null && !bypass;
 	}
 
 	/** Puts the player back where they should be. Keeps their rotation. */
