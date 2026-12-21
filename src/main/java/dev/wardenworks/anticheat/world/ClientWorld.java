@@ -12,6 +12,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -47,6 +48,7 @@ public final class ClientWorld {
 	public void clear() {
 		pending.clear();
 		predicted.clear();
+		putBacks.clear();
 		unsent.clear();
 		maybeKept.addAll(chunks);
 		maybeKept.addAll(chunkSent.map.keySet());
@@ -137,6 +139,59 @@ public final class ClientWorld {
 		if (sequence > lastSeq && lastSeq >= 0) return;
 		ackSequence = Math.max(ackSequence, sequence);
 		ackStamp = stamp();
+		for (PutBack b : putBacks) if (b.stamp < 0 && b.sequence <= sequence) {
+			b.stamp = ackStamp;
+			b.nanos = System.nanoTime();
+		}
+	}
+
+	/**
+	 * A block the client may have changed itself, and where it stood then. If the server says no and the block that
+	 * comes back is in the player, the client jumps back to where it stood when it changed it
+	 * (ClientLevel.syncBlockState), without a teleport and before it sends any move from there. So digging protected
+	 * ground flagged Nuker: the next dig came from two blocks above where the server had the player.
+	 */
+	private static final class PutBack {
+		final BlockPos pos;
+		final Vec3 at;
+		int sequence, stamp = -1;
+		/** When the answer went out, and the client tick it surely got there. */
+		long nanos, gotTick = -1;
+
+		PutBack(BlockPos pos, int sequence, Vec3 at) {
+			this.pos = pos;
+			this.sequence = sequence;
+			this.at = at;
+		}
+	}
+
+	private final java.util.ArrayList<PutBack> putBacks = new java.util.ArrayList<>();
+
+	/** The client may have changed this block itself just now, standing here. */
+	public void changedFrom(BlockPos pos, int sequence, Vec3 at) {
+		// a newer change on the same spot keeps where it first stood, and waits for the newer answer
+		for (PutBack b : putBacks) if (b.stamp < 0 && b.pos.equals(pos)) b.sequence = sequence;
+		if (putBacks.size() >= 16) putBacks.remove(0);
+		putBacks.add(new PutBack(pos.immutable(), sequence, at));
+	}
+
+	/** Adds the spots the client, last seen at from, may have jumped back to because the server put a block back into it. */
+	public void putBackSpots(Vec3 from, java.util.List<Vec3> to) {
+		if (putBacks.isEmpty()) return;
+		long now = System.nanoTime();
+		var level = ac.player().level();
+		for (int i = putBacks.size() - 1; i >= 0; i--) {
+			PutBack b = putBacks.get(i);
+			if (b.stamp < 0) continue;
+			// the client's next move after it got the answer already comes from there
+			if (b.gotTick >= 0 && ac.clientTicks - b.gotTick > 1 || now - b.nanos > AntiCheat.config.maxPing * 1_000_000L) {
+				putBacks.remove(i);
+				continue;
+			}
+			if (!level.isLoaded(b.pos) || level.getBlockState(b.pos).getCollisionShape(level, b.pos).isEmpty()) continue;
+			// only when it's in the player (with room for the move since the last one it sent)
+			if (new AABB(b.pos).inflate(1).intersects(ac.player().getDimensions(ac.player().getPose()).makeBoundingBox(from))) to.add(b.at);
+		}
 	}
 
 	/** The newest sequence number the client used. */
@@ -152,6 +207,7 @@ public final class ClientWorld {
 		if (sequence < lastSeq) {
 			ackSequence = -1;
 			ackStamp = -1;
+			putBacks.clear();
 		}
 		lastSeq = sequence;
 	}
@@ -175,6 +231,7 @@ public final class ClientWorld {
 			int seq = ackSequence;
 			predicted.values().removeIf(s -> s <= seq);
 		}
+		for (PutBack b : putBacks) if (b.gotTick < 0 && b.stamp >= 0 && ac.lag.has(b.stamp)) b.gotTick = ac.clientTicks;
 		forgetSent.confirmed(ac.lag, maybeKept::remove);
 		chunkSent.confirmed(ac.lag, chunks::add);
 	}

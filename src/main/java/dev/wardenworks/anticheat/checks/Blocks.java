@@ -12,7 +12,6 @@ import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.entity.Pose;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
@@ -75,6 +74,7 @@ public final class Blocks {
 		if (p.getAction() == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK
 				|| p.getAction() == ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK) {
 			ac.world.predicting(p.getPos(), p.getSequence(), 1);
+			ac.world.changedFrom(p.getPos(), p.getSequence(), ac.combat.clientSpot());
 		}
 		return drop;
 	}
@@ -110,7 +110,7 @@ public final class Blocks {
 					// a block that breaks right away leaves the client's remembered spot alone
 					if (airRate(pos) < 1) remember(pos, ac.clientTicks);
 				}
-				Vec3[] eyes = eyes(pl);
+				Vec3[] eyes = ac.combat.eyes(pl);
 				Aimed aim = new Aimed(pos, Vec3.atCenterOf(pos), false, eyes, pl.blockInteractionRange(), "started breaking", walls(eyes, pos), false);
 				aimed.add(aim);
 				if (locked()) return refuse(pos, p.getSequence(), null);
@@ -230,6 +230,7 @@ public final class Blocks {
 		BlockHitResult hit = p.getHitResult();
 		ac.world.predicting(hit.getBlockPos().relative(hit.getDirection()), p.getSequence(), 1);
 		ac.world.predicting(hit.getBlockPos(), p.getSequence(), 0);
+		ac.world.changedFrom(hit.getBlockPos(), p.getSequence(), ac.combat.clientSpot());
 		return drop;
 	}
 
@@ -250,7 +251,7 @@ public final class Blocks {
 			}
 		}
 		if (bad != null && ac.flag(Check.PLACE, blockType(bad), 1, bad)) return refuse(pos, p.getSequence(), hit.getDirection());
-		Vec3[] eyes = eyes(pl);
+		Vec3[] eyes = ac.combat.eyes(pl);
 		java.util.List<AABB> walls = walls(eyes, pos);
 		// The clicked spot is where the look ray hit, whatever the rotation: a wall on the line from every eye to it
 		// is known right now, so the click is stopped before it opens or places anything.
@@ -313,7 +314,7 @@ public final class Blocks {
 		ServerPlayer pl = ac.player();
 		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
 		double range = pl.blockInteractionRange() + Combat.POS_SLACK + Combat.EPS + (pl.isPassenger() ? 1 : 0);
-		Vec3[] eyes = eyes(pl);
+		Vec3[] eyes = ac.combat.eyes(pl);
 		AABB box = new AABB(pos);
 		double best = Double.MAX_VALUE;
 		for (Vec3 e : eyes) best = Math.min(best, hit != null ? e.distanceTo(hit.getLocation()) : Combat.distance(e, box));
@@ -340,42 +341,6 @@ public final class Blocks {
 
 	private static String blockType(String bad) {
 		return bad.contains("liquid interact") ? "Liquid Interact" : bad.contains("airplace") ? "Air Place" : bad.contains("blocks away") ? "Block Reach" : "Wrong Side";
-	}
-
-	static Vec3[] Combat_eyes(ServerPlayer p) {
-		double x = p.getX(), y = p.getY(), z = p.getZ();
-		Vec3 stand = new Vec3(x, y + p.getEyeHeight(Pose.STANDING), z), crouch = new Vec3(x, y + p.getEyeHeight(Pose.CROUCHING), z), now = new Vec3(x, y + p.getEyeHeight(), z);
-		// The client picks with the pose it has, and the server works its own out a tick or so later. Standing and
-		// crouching are always there; swimming, crawling and gliding (eyes at 0.4) only when it could be in one.
-		if (!mayBeLow(p)) return new Vec3[] {stand, crouch, now};
-		return new Vec3[] {stand, crouch, now, new Vec3(x, y + p.getEyeHeight(Pose.SWIMMING), z)};
-	}
-
-	/** Could the client be swimming, crawling or gliding while the server doesn't know yet? */
-	private static boolean mayBeLow(ServerPlayer p) {
-		Pose pose = p.getPose();
-		if (pose != Pose.STANDING && pose != Pose.CROUCHING) return true;
-		if (p.isInWater() || p.isFallFlying() || p.isAutoSpinAttack()) return true;
-		if (p.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.CHEST).has(net.minecraft.core.component.DataComponents.GLIDER)) return true;
-		// a crawl space: no room to crouch
-		AABB b = p.getBoundingBox();
-		return !p.level().noCollision(p, new AABB(b.minX, b.minY, b.minZ, b.maxX, b.minY + 1.5, b.maxZ).deflate(1.0E-3));
-	}
-
-	/**
-	 * Where it may look from: the server's spot, and the spot the client last sent when that's somewhere else.
-	 * Waiting for a teleport, the server keeps the old spot and ignores the moves, but the client goes on from where
-	 * it is until the teleport gets there (a click out of reach of the server's spot does nothing in vanilla anyway).
-	 * And after any teleport, Spigot and Paper throw away one later move without saying so (CraftBukkit's
-	 * justTeleported), so the server has the player a tick behind until the next one: a block placed in that tick
-	 * flagged Scaffold.
-	 */
-	private Vec3[] eyes(ServerPlayer p) {
-		Vec3[] e = Combat_eyes(p);
-		Vec3 own = ac.movement.lastSpot();
-		if (own == null || own.distanceToSqr(p.position()) < 1.0E-6) return e;
-		double x = own.x, y = own.y, z = own.z;
-		return new Vec3[] {e[0], e[1], e[2], new Vec3(x, y + p.getEyeHeight(Pose.STANDING), z), new Vec3(x, y + p.getEyeHeight(Pose.CROUCHING), z), new Vec3(x, y + p.getEyeHeight(), z)};
 	}
 
 	private int mem(BlockPos pos) {

@@ -254,19 +254,65 @@ public final class Combat {
 
 	private double lastRange = 3;
 
+	/** Where the client has itself: the last spot it sent, or the server's. */
+	Vec3 clientSpot() {
+		Vec3 own = ac.movement.lastSpot();
+		return own != null ? own : ac.player().position();
+	}
+
 	/**
-	 * Where it may hit from: the server's spot, and the spot the client last sent when that's somewhere else (after a
-	 * teleport Spigot and Paper drop one move without saying so, and the server has the player a tick behind).
+	 * Where it may hit, click and dig from.
+	 * <ul>
+	 * <li>The server's spot, and the spot the client last sent when that's somewhere else. Waiting for a teleport, the
+	 * server keeps the old spot and ignores the moves, but the client goes on from where it is until the teleport gets
+	 * there. And after any teleport, Spigot and Paper throw away one later move without saying so (CraftBukkit's
+	 * justTeleported), so the server has the player a tick behind until the next one: a block placed in that tick
+	 * flagged Scaffold.</li>
+	 * <li>Where it may have jumped back to when the server put a block back (see {@link
+	 * dev.wardenworks.anticheat.world.ClientWorld#changedFrom}).</li>
+	 * </ul>
+	 * The client picks with the pose it has, and the server works its own out a tick or so later. Standing and
+	 * crouching are always there; swimming, crawling and gliding (eyes at 0.4) only when it could be in one.
 	 */
 	Vec3[] eyes(ServerPlayer p) {
-		double x = p.getX(), y = p.getY(), z = p.getZ();
-		double a = p.getEyeHeight(Pose.STANDING), b = p.getEyeHeight(Pose.CROUCHING), c = p.getEyeHeight(), d = lastEye == 0 ? c : lastEye;
-		Vec3 own = ac.movement.lastSpot();
-		if (own == null || own.distanceToSqr(p.position()) < 1.0E-6) {
-			return new Vec3[] {new Vec3(x, y + a, z), new Vec3(x, y + b, z), new Vec3(x, y + c, z), new Vec3(x, y + d, z)};
+		double[] h = {p.getEyeHeight(Pose.STANDING), p.getEyeHeight(Pose.CROUCHING), p.getEyeHeight(), lastEye, mayBeLow(p) ? p.getEyeHeight(Pose.SWIMMING) : 0};
+		ArrayList<Vec3> spots = new ArrayList<>(3);
+		spots.add(p.position());
+		spots.add(clientSpot());
+		ac.world.putBackSpots(clientSpot(), spots);
+		ArrayList<Vec3> eyes = new ArrayList<>(8);
+		for (int i = 0; i < spots.size(); i++) {
+			Vec3 at = spots.get(i);
+			boolean twice = false;
+			for (int j = 0; j < i; j++) twice |= at.distanceToSqr(spots.get(j)) < 1.0E-6;
+			if (twice) continue;
+			for (int k = 0; k < h.length; k++) {
+				boolean same = h[k] == 0;
+				for (int j = 0; j < k; j++) same |= h[j] == h[k];
+				if (!same) eyes.add(at.add(0, h[k], 0));
+			}
 		}
-		return new Vec3[] {new Vec3(x, y + a, z), new Vec3(x, y + b, z), new Vec3(x, y + c, z), new Vec3(x, y + d, z),
-				new Vec3(own.x, own.y + a, own.z), new Vec3(own.x, own.y + b, own.z), new Vec3(own.x, own.y + c, own.z), new Vec3(own.x, own.y + d, own.z)};
+		return eyes.toArray(new Vec3[0]);
+	}
+
+	/** Last time the server let go of a low pose (stopped gliding...): the client keeps it until it hears about that. */
+	private int lowStamp = -1;
+	private long lowTick = Long.MIN_VALUE / 2;
+	private boolean wasLow;
+
+	private static boolean low(ServerPlayer p) {
+		Pose pose = p.getPose();
+		return pose != Pose.STANDING && pose != Pose.CROUCHING;
+	}
+
+	/** Could the client be swimming, crawling or gliding while the server doesn't know yet? */
+	private boolean mayBeLow(ServerPlayer p) {
+		if (wasLow || lowStamp >= 0 && !ac.lag.has(lowStamp) || ac.clientTicks - lowTick < 2 || low(p)) return true;
+		if (p.isInWater() || p.isFallFlying() || p.isAutoSpinAttack()) return true;
+		if (p.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.CHEST).has(DataComponents.GLIDER)) return true;
+		// a crawl space: no room to crouch
+		AABB b = p.getBoundingBox();
+		return !p.level().noCollision(p, new AABB(b.minX, b.minY, b.minZ, b.maxX, b.minY + 1.5, b.maxZ).deflate(1.0E-3));
 	}
 
 	static double distance(Vec3 eye, AABB box) {
@@ -322,6 +368,13 @@ public final class Combat {
 		if (!hits.isEmpty()) rotation(ac.movement.lastYaw(), ac.movement.lastPitch(), ac.movement.lastYaw());
 		ServerPlayer p = ac.player();
 		lastEye = p.getEyeHeight();
+		boolean low = low(p);
+		if (wasLow && !low) lowStamp = ac.lag.stamp();
+		wasLow = low;
+		if (lowStamp >= 0 && ac.lag.has(lowStamp)) {
+			lowStamp = -1;
+			lowTick = ac.clientTicks;
+		}
 		lastRange = p.getAttributeValue(Attributes.ENTITY_INTERACTION_RANGE);
 		if (!p.isUsingItem()) usingSince = -1;
 	}
