@@ -26,6 +26,8 @@ import org.jetbrains.annotations.Nullable;
 public final class ClientEntities {
 	/** Ticks the client takes to move an entity to a new position (vanilla default is 3; some take longer). */
 	static final int SETTLE_TICKS = 4;
+	/** How long a spot it left still counts a little (see {@link #widen}). */
+	static final int TRAIL_TICKS = 16;
 
 	public static final class Pos {
 		final double x, y, z;
@@ -47,13 +49,22 @@ public final class ClientEntities {
 		public final int id;
 		final VecDeltaCodec codec = new VecDeltaCodec();
 		final ArrayList<Pos> positions = new ArrayList<>(4);
+		/** Spots from before those that it only left a few ticks ago, oldest first. */
+		final ArrayList<Pos> left = new ArrayList<>(4);
 		/** Removal sent with this stamp, or -1. */
 		int removedStamp = -1;
 		/** Stamp of its spawn: the client can't have it before the ping just before that is answered. */
 		int spawnStamp;
+		/** The size it had when we last sent anything about it. */
+		double width, height;
 		/** Size changes (scale, pose) not confirmed yet: keep the bigger box until then. */
 		int sizeStamp = -1;
 		double bigWidth, bigHeight;
+		/** What it rides, as we last told the client. -1 for nothing. */
+		int vehicle = -1;
+		/** Got on or off something with this stamp, or -1. Where the client shows it isn't clear until it has that. */
+		int rideStamp = -1;
+		long rideNanos, rideTick = Long.MIN_VALUE / 2;
 		/** Pushes the player on the client (a mob, not an armor stand): how wide, and pushes a tick (players 2). 0 if not. */
 		double pushWidth;
 		int pushes;
@@ -99,6 +110,7 @@ public final class ClientEntities {
 		unconfirmed.clear();
 		marks.clear();
 		markStamps.clear();
+		riders.clear();
 	}
 
 	public @Nullable Tracked get(int id) {
@@ -167,6 +179,7 @@ public final class ClientEntities {
 		if (t.positions.size() > 12) prune(t, p.sentNanos);
 		if (t.positions.size() > 64) {
 			t.positions.remove(0);
+			t.left.clear();
 			t.boundsOk = false;
 		}
 		unconfirmed.add(p);
@@ -196,6 +209,10 @@ public final class ClientEntities {
 					all.add(new long[] {o.sizeStamp, ts.size()});
 					ts.add(o);
 				}
+				if (o.rideStamp >= 0) {
+					all.add(new long[] {o.rideStamp, ts.size()});
+					ts.add(o);
+				}
 			}
 			all.sort((a, b) -> Long.compare(a[0], b[0]));
 			marks.clear();
@@ -221,6 +238,10 @@ public final class ClientEntities {
 		gone.remove(p.getId());
 		if (AntiCheat.server != null) {
 			var e = ac.player().level().getEntity(p.getId());
+			if (e != null) {
+				t.width = e.getBbWidth();
+				t.height = e.getBbHeight();
+			}
 			if (e instanceof net.minecraft.world.entity.LivingEntity && !(e instanceof net.minecraft.world.entity.decoration.ArmorStand)) {
 				t.pushWidth = e.getBbWidth();
 				t.pushes = e instanceof net.minecraft.world.entity.player.Player ? 2 : 1;
@@ -253,6 +274,9 @@ public final class ClientEntities {
 			Tracked t = map.get(ids.getInt(i));
 			if (t != null && t.removedStamp < 0) {
 				t.removedStamp = stamp;
+				// whoever rode it falls off on the client, no packet says so
+				int[] was = riders.remove(t.id);
+				if (was != null) for (int r : was) getsOff(r, t.id);
 				mark(t, stamp);
 			}
 		}
@@ -286,8 +310,33 @@ public final class ClientEntities {
 		moved(t, v);
 	}
 
+	/** Who rides what, as we last sent it: vehicle id to its riders' ids. */
+	private final Int2ObjectOpenHashMap<int[]> riders = new Int2ObjectOpenHashMap<>();
+
 	public void passengers(ClientboundSetPassengersPacket p) {
-		// riders move with their vehicle on the client; the vehicle's positions cover them well enough
+		int v = p.getVehicle();
+		int[] now = p.getPassengers(), was = now.length == 0 ? riders.remove(v) : riders.put(v, now);
+		for (int id : now) rides(id, v);
+		if (was != null) for (int id : was) if (!contains(now, id)) getsOff(id, v);
+	}
+
+	private static boolean contains(int[] ids, int id) {
+		for (int i : ids) if (i == id) return true;
+		return false;
+	}
+
+	private void getsOff(int id, int vehicle) {
+		Tracked t = map.get(id);
+		if (t != null && t.vehicle == vehicle) rides(id, -1);
+	}
+
+	private void rides(int id, int vehicle) {
+		Tracked t = map.get(id);
+		if (t == null || t.vehicle == vehicle) return;
+		t.vehicle = vehicle;
+		t.rideStamp = ac.lag.stamp();
+		t.rideNanos = System.nanoTime();
+		mark(t, t.rideStamp);
 	}
 
 	public void data(ClientboundSetEntityDataPacket p) {
@@ -303,8 +352,11 @@ public final class ClientEntities {
 		if (t == null || AntiCheat.server == null) return;
 		var e = ac.player().level().getEntity(id);
 		if (e == null) return;
-		t.bigWidth = Math.max(t.sizeStamp >= 0 ? t.bigWidth : 0, e.getBbWidth());
-		t.bigHeight = Math.max(t.sizeStamp >= 0 ? t.bigHeight : 0, e.getBbHeight());
+		// the size it had before counts too: a player who just sneaked or took off is still tall on the client
+		t.bigWidth = Math.max(t.sizeStamp >= 0 ? t.bigWidth : t.width, e.getBbWidth());
+		t.bigHeight = Math.max(t.sizeStamp >= 0 ? t.bigHeight : t.height, e.getBbHeight());
+		t.width = e.getBbWidth();
+		t.height = e.getBbHeight();
 		t.sizeStamp = ac.lag.stamp();
 		mark(t, t.sizeStamp);
 	}
@@ -326,6 +378,10 @@ public final class ClientEntities {
 				continue;
 			}
 			if (t.sizeStamp >= 0 && ac.lag.has(t.sizeStamp)) t.sizeStamp = -1;
+			if (t.rideStamp >= 0 && ac.lag.has(t.rideStamp)) {
+				t.rideStamp = -1;
+				t.rideTick = tick;
+			}
 		}
 		if (gone.size() > 4096) gone.clear();
 	}
@@ -349,9 +405,75 @@ public final class ClientEntities {
 			}
 		}
 		if (keepFrom > 0) {
+			for (int i = 0; i < keepFrom; i++) {
+				// it went on to the next spot when the client got that one
+				long next = t.positions.get(i + 1).confirmedTick;
+				if (next >= 0 && tick - next < TRAIL_TICKS) t.left.add(t.positions.get(i));
+				else t.left.clear();
+			}
 			t.positions.subList(0, keepFrom).clear();
 			t.boundsOk = false;
 		}
+		while (!t.left.isEmpty()) {
+			long next = (t.left.size() > 1 ? t.left.get(1) : t.positions.get(0)).confirmedTick;
+			if (next >= 0 && tick - next < TRAIL_TICKS) break;
+			t.left.remove(0);
+		}
+	}
+
+	/**
+	 * Makes b = {min x, y, z, max x, y, z} wide enough for the spots it left a moment ago. The client moves an entity a
+	 * third of what's left, then half, then all of it, but anything new about it (just turning its head does it) starts
+	 * that over. So it may only get a third closer each tick, and still be a bit short of a spot it got a while ago:
+	 * a hit on the back edge of a player who suddenly stopped missed our box.
+	 */
+	private void widen(Tracked t, double[] b) {
+		if (t.left.isEmpty()) return;
+		int old = t.left.size(), n = old + t.positions.size();
+		Pos p = t.left.get(0);
+		double[] lo = {p.x, p.y, p.z}, hi = {p.x, p.y, p.z};
+		int at = 1;
+		for (long k = spot(t, 1).confirmedTick; k < ac.clientTicks; k++) {
+			while (at + 1 < n && spot(t, at + 1).confirmedTick >= 0 && spot(t, at + 1).confirmedTick <= k) at++;
+			p = spot(t, at);
+			for (int i = 0; i < 3; i++) {
+				double to = i == 0 ? p.x : i == 1 ? p.y : p.z;
+				lo[i] = to < lo[i] ? to : lo[i] + (to - lo[i]) / 3;
+				hi[i] = to > hi[i] ? to : hi[i] + (to - hi[i]) / 3;
+			}
+		}
+		for (int i = 0; i < 3; i++) {
+			b[i] = Math.min(b[i], lo[i]);
+			b[i + 3] = Math.max(b[i + 3], hi[i]);
+		}
+	}
+
+	private static Pos spot(Tracked t, int i) {
+		return i < t.left.size() ? t.left.get(i) : t.positions.get(i - t.left.size());
+	}
+
+	/**
+	 * The box a target could be in on the client right now. A rider's spot is never sent, it goes wherever the client
+	 * has its vehicle. Null if we can't tell.
+	 */
+	public @Nullable AABB possibleBox(net.minecraft.world.entity.Entity e) {
+		Tracked t = map.get(e.getId());
+		if (t == null) return null;
+		// getting on or off: it's somewhere between the two on the client
+		if (t.vehicle != (e.getVehicle() == null ? -1 : e.getVehicle().getId())) return null;
+		boolean late = System.nanoTime() - t.rideNanos > AntiCheat.config.maxPing * 1_000_000L;
+		if (t.rideStamp >= 0 && !late || ac.clientTicks - t.rideTick < SETTLE_TICKS) return null;
+		if (!e.isPassenger()) return possibleBox(e.getId(), e.getBbWidth(), e.getBbHeight());
+		var root = e.getRootVehicle();
+		AABB r = possibleBox(root.getId(), 0, 0);
+		if (r == null) return null;
+		Vec3 seat = e.position().subtract(root.position());
+		double w = Math.max(e.getBbWidth(), t.width) / 2, h = Math.max(e.getBbHeight(), t.height);
+		// the seat turns with the vehicle, and may bob a little
+		double turn = Math.sqrt(seat.x * seat.x + seat.z * seat.z) + 0.1;
+		Tracked rt = map.get(root.getId());
+		double rw = Math.max(rt.width, rt.sizeStamp >= 0 ? rt.bigWidth : 0) / 2, rh = Math.max(rt.height, rt.sizeStamp >= 0 ? rt.bigHeight : 0);
+		return new AABB(r.minX + rw - turn - w, r.minY + seat.y - 0.25, r.minZ + rw - turn - w, r.maxX - rw + turn + w, r.maxY - rh + seat.y + h + 0.25, r.maxZ - rw + turn + w);
 	}
 
 	/**
@@ -362,6 +484,9 @@ public final class ClientEntities {
 		Tracked t = map.get(id);
 		if (t == null || t.positions.isEmpty()) return null;
 		prune(t);
+		// what we last sent it as, not just what it is now: the server changes the size before it says so
+		width = Math.max(width, t.width);
+		height = Math.max(height, t.height);
 		if (t.sizeStamp >= 0) {
 			width = Math.max(width, t.bigWidth);
 			height = Math.max(height, t.bigHeight);
@@ -376,8 +501,10 @@ public final class ClientEntities {
 			maxY = Math.max(maxY, p.y);
 			maxZ = Math.max(maxZ, p.z);
 		}
+		double[] b = {minX, minY, minZ, maxX, maxY, maxZ};
+		widen(t, b);
 		double w = width / 2;
-		return new AABB(minX - w, minY, minZ - w, maxX + w, maxY + height, maxZ + w);
+		return new AABB(b[0] - w, b[1], b[2] - w, b[3] + w, b[4] + height, b[5] + w);
 	}
 
 	/**
@@ -388,6 +515,7 @@ public final class ClientEntities {
 	public @Nullable AABB settledBox(int id, double width, double height) {
 		Tracked t = map.get(id);
 		if (t == null || t.positions.isEmpty() || t.removedStamp >= 0 || t.sizeStamp >= 0 || t.crystalHit) return null;
+		if (Math.abs(width - t.width) > 1e-3 || Math.abs(height - t.height) > 1e-3) return null;
 		prune(t);
 		if (t.positions.size() != 1) return null;
 		Pos p = t.positions.get(0);

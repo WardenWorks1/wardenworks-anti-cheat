@@ -2,6 +2,7 @@ package dev.wardenworks.anticheat.selftest;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
@@ -141,8 +142,64 @@ final class CpvpScenarios {
 		else b.useOn(base, Direction.UP, top);
 	}
 
+	/**
+	 * Hits a player all over its hitbox, just as the client shows it: the other one strafes, stops, turns, jumps and
+	 * sneaks the whole time and gets knocked around by the hits.
+	 */
+	static void hitbox(Run r, int ping, int jitter) {
+		Bot b = r.bot("", 0.5, 0, 0.5, 0, ping, jitter);
+		Bot o = r.bot("o", 0.5, 0, 3.0, 180, ping / 2, jitter);
+		o.player.addEffect(new MobEffectInstance(dev.wardenworks.anticheat.platform.Fx.RESISTANCE, 20 * 60, 4));
+		Random rnd = new Random(5);
+		o.script = (oo, t) -> {
+			oo.lookAt(b.player.getEyePosition().add(rnd.nextDouble() - 0.5, 0, rnd.nextDouble() - 0.5));
+			double d = oo.body.p.position().distanceTo(b.body.p.position());
+			int k = t % 40;
+			oo.press(d > 2.8, d < 1.6, k < 9, k >= 20 && k < 29, rnd.nextInt(12) == 0, t % 14 > 6, d > 3.5);
+		};
+		Shown sees = new Shown(b, o.player);
+		int[] hits = {0};
+		b.script = (bb, t) -> {
+			AABB box = sees.box();
+			if (t > 20 && box != null && Shown.aim(bb, box, rnd, 3.0)) {
+				bb.attack(o.player);
+				hits[0]++;
+			}
+			sees.tick();
+		};
+		r.check(() -> hits[0] < 80 ? "only got " + hits[0] + " hits in" : null);
+	}
+
 	static void add(List<Scenario> l) {
 		// ---------------------------------------------------------------- legit
+		l.add(new Scenario("hitbox", 500, r -> hitbox(r, 40, 10)));
+		l.add(new Scenario("hitbox_lag", 500, r -> hitbox(r, 180, 30)));
+		l.add(new Scenario("hitbox_badlag", 500, r -> hitbox(r, 300, 80)));
+		l.add(new Scenario("hit_rider", 200, r -> {
+			// hits a zombie on a horse that walks past: only the horse's spots get sent
+			var horse = r.dummy(EntityType.HORSE, -3.5, 0, 3.0);
+			var rider = r.target(EntityType.ZOMBIE, -3.5, 1.2, 3.0);
+			rider.startRiding(horse);
+			Bot b = r.bot("", 0.5, 0, 0.5, 0, 120, 30);
+			Shown sees = new Shown(b, horse);
+			Random rnd = new Random(6);
+			int[] hits = {0};
+			b.script = (bb, t) -> {
+				double x = Math.sin(t / 15.0) * 3;
+				horse.setPos(r.v(0.5 + x, 0, 3.0));
+				// gets off near the end, onto its own feet
+				if (t == 150) rider.stopRiding();
+				if (t > 30 && t % 5 == 0 && sees.at != null && rider.getVehicle() == horse) {
+					AABB box = rider.getBoundingBox().move(sees.at.subtract(horse.position()));
+					if (Shown.aim(bb, box, rnd, 3.0)) {
+						bb.attack(rider);
+						hits[0]++;
+					}
+				}
+				sees.tick();
+			};
+			r.check(() -> hits[0] < 8 ? "only got " + hits[0] + " hits in" : Run.landed(rider) == 0 ? "no hit landed" : null);
+		}));
 		l.add(new Scenario("optimizer", 240, r -> optimizer(r, 60, 15, false, false)));
 		l.add(new Scenario("optimizer_lag", 240, r -> optimizer(r, 250, 60, true, true)));
 		l.add(new Scenario("optimizer_gone", 260, r -> {

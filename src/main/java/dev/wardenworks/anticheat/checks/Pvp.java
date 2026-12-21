@@ -264,7 +264,7 @@ public final class Pvp {
 	 */
 	boolean behindCrystal(@Nullable Entity e) {
 		if (crystalBox == null || e == null) return false;
-		AABB box = crystalBox.inflate(0.1), b = ac.entities.possibleBox(e.getId(), e.getBbWidth(), e.getBbHeight());
+		AABB box = crystalBox.inflate(0.1), b = ac.entities.possibleBox(e);
 		if (b == null) b = e.getBoundingBox();
 		if (b.intersects(box)) return true;
 		Vec3[] eyes = ac.combat.eyes(ac.player());

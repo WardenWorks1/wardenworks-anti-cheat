@@ -155,7 +155,7 @@ public final class Combat {
 		if (busy) drop |= cancel(Check.BUSY, player.getUseItem().is(net.minecraft.world.item.Items.SHIELD) ? "Auto Block" : "Hit While Using", 1, "hit while using " + player.getUseItem().getHoverName().getString());
 
 		if (ac.awaitingTeleport() || ac.movement.following()) return drop;
-		AABB box = ac.entities.possibleBox(tracked, target.getBbWidth(), target.getBbHeight());
+		AABB box = ac.entities.possibleBox(target);
 		if (box == null) return drop;
 
 		double margin = target.getPickRadius();

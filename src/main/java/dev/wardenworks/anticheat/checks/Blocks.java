@@ -677,7 +677,8 @@ public final class Blocks {
 		Vec3 end = eye.add(dir.scale(maxT));
 		AABB around = new AABB(eye, end).inflate(1.0);
 		for (var e : pl.level().getEntities(pl, around, e -> !e.isSpectator() && e.isPickable())) {
-			if (e.getRootVehicle() == pl.getRootVehicle()) continue;
+			// a rider's spot is never sent, so we don't have a sure one
+			if (e.isPassenger() || e.getRootVehicle() == pl.getRootVehicle()) continue;
 			AABB box = ac.entities.settledBox(e.getId(), e.getBbWidth(), e.getBbHeight());
 			if (box == null) continue;
 			// a little smaller than it is, so being off by a hair never counts
