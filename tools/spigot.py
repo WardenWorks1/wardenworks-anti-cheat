@@ -45,6 +45,7 @@ BY_NAME = [
     ('net.minecraft.world.entity.Entity', 'updateInWaterStateAndDoWaterCurrentPushing', ''),
     ('net.minecraft.world.entity.LivingEntity', 'noJumpDelay', None),
     ('net.minecraft.world.entity.projectile.FireworkRocketEntity', 'attachedToEntity', None),
+    ('net.minecraft.network.protocol.game.ClientboundEntityEventPacket', 'entityId', None),
     ('net.minecraft.network.protocol.game.ClientboundMoveEntityPacket', 'entityId', None),
     ('net.minecraft.network.protocol.game.ServerboundInteractPacket', 'entityId', None),
     ('net.minecraft.network.protocol.game.ServerboundMovePlayerPacket', 'onGround', None),
@@ -59,6 +60,18 @@ BY_NAME = [
 ]
 # only in some versions
 OPTIONAL = {'finalMovementsThisTick', 'fluidOnEyes', 'updateFluidOnEyes', 'updateInWaterStateAndDoWaterCurrentPushing'}
+# only in 26.x, which uses Mojang's names
+NOT_HERE = {'fluidInteraction', 'trackerByFluid'}
+
+
+def check_names():
+    """Stops the build if Priv.java looks something up that isn't in BY_NAME: the plugin wouldn't run on Spigot 1.21.x."""
+    text = open(os.path.join(ROOT, 'src/main/java/dev/wardenworks/anticheat/platform/Priv.java'), encoding='utf-8').read()
+    used = set(re.findall(r'\b(?:var|field|method)\((?:[\w.]*\.)?(\w+)\.class, "(\w+)"', text))
+    known = {(owner.split('.')[-1], member) for owner, member, _ in BY_NAME}
+    missing = sorted(u for u in used - known if u[1] not in NOT_HERE)
+    if not used or missing:
+        sys.exit('not in BY_NAME: ' + ', '.join('.'.join(m) for m in missing))
 
 
 def one(pattern):
@@ -133,6 +146,7 @@ def add_file(jar, name, text):
 
 
 def main():
+    check_names()
     ss = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(ROOT), 'ac-plugin-test', 'buildtools', 'BuildData', 'bin', 'SpecialSource.jar')
     if not os.path.isfile(ss):
         sys.exit('no SpecialSource jar at ' + ss)

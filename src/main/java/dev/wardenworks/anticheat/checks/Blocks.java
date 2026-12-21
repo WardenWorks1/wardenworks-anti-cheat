@@ -117,6 +117,8 @@ public final class Blocks {
 				String bad = reachAndFace(pos, p.getDirection(), null);
 				if (bad != null && ac.flag(Check.BREAK, blockType(bad), 1, bad)) return refuse(pos, p.getSequence(), null);
 				ServerPlayer pl = ac.player();
+				// nothing there to break, vanilla turns it down without loading the chunk
+				if (!pl.level().isLoaded(pos)) return false;
 				if (!ac.mightBeCreative() && !pl.getAbilities().instabuild) {
 					digPos = pos;
 					digStart = ac.clientTicks;
@@ -663,8 +665,10 @@ public final class Blocks {
 	 * while it's open or still closing. (Closing a kit and breaking the box right after, looking at the lid.)
 	 */
 	private static AABB digBox(ServerLevel level, BlockPos pos) {
-		BlockState st = level.getBlockState(pos);
 		AABB b = new AABB(pos);
+		// (asked before the reach is checked: a dig far away mustn't load the chunk there)
+		if (!level.isLoaded(pos)) return b;
+		BlockState st = level.getBlockState(pos);
 		if (!(st.getBlock() instanceof net.minecraft.world.level.block.ShulkerBoxBlock)) return b;
 		Direction d = st.getValue(net.minecraft.world.level.block.ShulkerBoxBlock.FACING);
 		return b.expandTowards(d.getStepX() * 0.5, d.getStepY() * 0.5, d.getStepZ() * 0.5);

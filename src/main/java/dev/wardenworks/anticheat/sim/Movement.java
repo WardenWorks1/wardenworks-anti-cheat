@@ -1012,7 +1012,7 @@ public final class Movement {
 		double allow = allowance(pl, s, can);
 		if (warmup > 0) {
 			allow += warmup == WARMUP ? 4.0 : 0.5;
-			blockRoom = false;
+			blockRoom = lidOnly = false;
 		}
 
 		s.save(base);
@@ -1276,6 +1276,7 @@ public final class Movement {
 			int fp = fluidAt(s, s.position());
 			if (fluidAt(s, before) != fp || fluidAt(s, claimed) != fp) fluidEdgeTick = ac.clientTicks;
 		}
+		if (exact && unsureAt != ac.clientTicks) columnOff = false;
 		knocked = pushForced && primaryK >= 1;
 		tickFromVy = fromVy;
 		double excess = exact ? 0 : excess(claimed, pred, before, bestOff, allow, 0);
@@ -1395,6 +1396,15 @@ public final class Movement {
 	 * jumping out and falling in flagged small Glide. Floating on top the whole time (Jesus) gets none.
 	 */
 	private static final double FLUID_EDGE_SLACK = 0.09;
+	/**
+	 * How far up or down the client may be off each tick after water changed around it, until our copy is in step again.
+	 * Kelp placed or broken over soul sand stops or starts a bubble column, on the server first. A column pushes once per
+	 * block it touches, up to a top speed, so taking over the client's speed isn't exact for a few ticks.
+	 */
+	private static final double COLUMN_SLACK = 0.12;
+	private static final int COLUMN_TICKS = 10;
+	/** The most a bubble column speeds a player up in one tick: 0.1 in its top block and 0.06 in two more, and a bit. */
+	private static final double COLUMN_PUSH = 0.3;
 	/** The most a current speeds anyone up each tick (water 0.014, lava less), and a bit. */
 	private static final double CURRENT_PUSH = 0.016;
 	/** How much faster than we think it may sink in water or lava each tick. */
@@ -1565,6 +1575,10 @@ public final class Movement {
 		// right as it goes into or out of water: a little room up or down
 		if (claimed != null && sim != null && !sim.isFallFlying() && ac.clientTicks - fluidEdgeTick <= 2 && d.y != 0) {
 			d = new Vec3(d.x, Math.signum(d.y) * Math.max(0, Math.abs(d.y) - FLUID_EDGE_SLACK), d.z);
+			off = d.length();
+		}
+		if (claimed != null && columnOff && ac.clientTicks - columnAt <= COLUMN_TICKS && sim != null && !sim.isFallFlying() && d.y != 0) {
+			d = new Vec3(d.x, Math.signum(d.y) * Math.max(0, Math.abs(d.y) - COLUMN_SLACK), d.z);
 			off = d.length();
 		}
 		// a push the client took a tick before our copy did: our copy got it twice
@@ -2174,6 +2188,19 @@ public final class Movement {
 
 	/** Client tick blocks around the player were last unsure. */
 	private long unsureAt = -10;
+	/** Client tick there last was water that may be a bubble column on one side only, and whether we've been off since. */
+	private long columnAt = -1000;
+	private boolean columnOff;
+
+	/** Is there a full block of water in this box? Only those turn into bubble columns and back (kelp counts as one). */
+	private static boolean sourceWaterIn(net.minecraft.world.level.Level level, AABB box) {
+		if (box.getXsize() * box.getYsize() * box.getZsize() > 512) return true;
+		for (BlockPos p : BlockPos.betweenClosed(BlockPos.containing(box.minX, box.minY, box.minZ), BlockPos.containing(box.maxX, box.maxY, box.maxZ))) {
+			var f = level.isLoaded(p) ? level.getFluidState(p) : null;
+			if (f != null && f.isSource() && f.is(net.minecraft.tags.FluidTags.WATER)) return true;
+		}
+		return false;
+	}
 
 	private double allowance(ServerPlayer pl, SimPlayer s, int can) {
 		double allow = 0;
@@ -2202,6 +2229,10 @@ public final class Movement {
 		if (ac.world.unsureForSim(area) || ac.world.antiEspFakeIn(reach.inflate(0.8))) {
 			unsureAt = ac.clientTicks;
 			allow += 1.0;
+			if (sourceWaterIn(pl.level(), reach)) {
+				columnAt = ac.clientTicks;
+				columnOff = true;
+			}
 		} else if (ac.clientTicks - unsureAt <= 1) {
 			allow += 1.0;
 		} else if (ac.clientTicks - unsureAt == 2 && lastOffset > MATCH) {
@@ -2209,6 +2240,8 @@ public final class Movement {
 			// soul sand and honey leave 40%, ice nearly all. One tick later it's right again.
 			allow += Math.min(0.5, 0.04 + lastMoveLength * 0.6);
 		}
+		// a column the client still has (or already has) pushes it up more than our copy
+		if (ac.clientTicks - columnAt <= 2) blockPushUp += COLUMN_PUSH;
 		double forBlocks = allow;
 		if (AntiCheat.pistonNear(pl.level(), box.inflate(2.0))) allow += 1.5;
 		lidOnly = false;

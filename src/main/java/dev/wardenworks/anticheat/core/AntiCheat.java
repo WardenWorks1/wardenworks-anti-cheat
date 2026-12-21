@@ -37,6 +37,12 @@ public final class AntiCheat {
 		LogFile.start(s.getServerDirectory());
 		FlagHistory.start(s.getServerDirectory());
 		LogFile.write("Server started. Anti-Cheat " + version() + (config.silent ? " in silent mode" : ""));
+		try {
+			// looks up the game's private fields now, so one that's missing shows at start and not when someone joins
+			Class.forName("dev.wardenworks.anticheat.platform.Priv");
+		} catch (Throwable e) {
+			LOG.error("WardenWorks Anti-Cheat can't read what it needs on this server, it won't work here", e);
+		}
 	}
 
 	public static void stop() {
