@@ -44,6 +44,7 @@ final class Scenarios {
 		cheats(l);
 		Meteor.add(l);
 		Others.add(l);
+		CpvpScenarios.add(l);
 		Load.add(l);
 		return l;
 	}

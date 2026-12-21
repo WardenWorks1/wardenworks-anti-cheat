@@ -48,6 +48,7 @@ public final class Incoming {
 				return false;
 			}
 			ac.seen(packet);
+			ac.pvp.seen(packet);
 			return switch (packet) {
 				case ServerboundPongPacket p -> {
 					ac.pong(p);
@@ -68,18 +69,23 @@ public final class Incoming {
 					ac.lateStage();
 					yield ac.movement.flyingPacket(p.isFlying());
 				}
-				case ServerboundInteractPacket p -> ac.combat.interact(p);
+				// Combat first, and both always run (Combat keeps track of every hit)
+				case ServerboundInteractPacket p -> ac.combat.interact(p) | ac.pvp.entity(p);
 				//#if MC >= 26.1
-				case net.minecraft.network.protocol.game.ServerboundAttackPacket p -> ac.combat.interact(p);
+				case net.minecraft.network.protocol.game.ServerboundAttackPacket p -> ac.combat.interact(p) | ac.pvp.entity(p);
 				//#endif
 				case ServerboundSwingPacket p -> ac.combat.swing(p.getHand());
-				case ServerboundPlayerActionPacket p -> ac.blocks.action(p);
-				case ServerboundUseItemOnPacket p -> ac.blocks.useItemOn(p);
-				case ServerboundUseItemPacket p -> ac.blocks.useItem(p);
+				case ServerboundPlayerActionPacket p -> ac.blocks.action(p) | ac.pvp.action(p);
+				case ServerboundUseItemOnPacket p -> {
+					boolean dropped = ac.blocks.useItemOn(p);
+					yield ac.pvp.useItemOn(p, dropped) || dropped;
+				}
+				case ServerboundUseItemPacket p -> ac.blocks.useItem(p) || ac.pvp.useItem(p);
 				case ServerboundSetCarriedItemPacket p -> ac.carriedItem(p.getSlot());
 				case ServerboundContainerClickPacket p -> ac.invMove.click(p);
 				case net.minecraft.network.protocol.game.ServerboundContainerClosePacket p -> {
 					ac.group.clickOpen = false;
+					ac.invMove.closed();
 					yield false;
 				}
 				case ServerboundCommandSuggestionPacket p -> ac.tabComplete();

@@ -3,6 +3,7 @@ package dev.wardenworks.anticheat.core;
 import dev.wardenworks.anticheat.checks.Blocks;
 import dev.wardenworks.anticheat.checks.Combat;
 import dev.wardenworks.anticheat.checks.InvMove;
+import dev.wardenworks.anticheat.checks.Pvp;
 import dev.wardenworks.anticheat.checks.Timer;
 import dev.wardenworks.anticheat.net.ConnState;
 import dev.wardenworks.anticheat.net.Lag;
@@ -48,6 +49,7 @@ public final class AcPlayer {
 	public final Movement movement;
 	public final Blocks blocks = new Blocks(this);
 	public final InvMove invMove = new InvMove(this);
+	public final Pvp pvp = new Pvp(this);
 
 	private final double[] vl = new double[Check.values().length];
 	private final long[] vlTime = new long[Check.values().length];
@@ -359,6 +361,7 @@ public final class AcPlayer {
 		world.confirmed(confirmed);
 		movement.confirmed(confirmed);
 		timer.confirmed(confirmed);
+		pvp.confirmed();
 	}
 
 	/** A respawn or dimension change was sent. */
@@ -401,6 +404,7 @@ public final class AcPlayer {
 		timer.tickEnd(arrivedNanos);
 		blocks.tickEnd();
 		combat.tickEnd();
+		pvp.tickEnd();
 		boolean using = conn.player.isUsingItem();
 		if (using != notedUsing) {
 			notedUsing = using;
@@ -548,7 +552,7 @@ public final class AcPlayer {
 			conn.send(new net.minecraft.network.protocol.game.ClientboundSetHeldSlotPacket(conn.player.getInventory().getSelectedSlot()));
 			return true;
 		}
-		else if (group.slotFixed != null && wrongOrder("Attribute Swap", "changed hotbar slot right after " + group.slotFixed + " in the same tick")) {
+		else if (group.slotFixed != null && wrongOrder(swapName(slot), "changed hotbar slot right after " + group.slotFixed + " in the same tick")) {
 			// The hit already used the other item: no more hits for a while, and the client gets its real slot back.
 			combat.lock();
 			conn.send(new net.minecraft.network.protocol.game.ClientboundSetHeldSlotPacket(conn.player.getInventory().getSelectedSlot()));
@@ -564,6 +568,15 @@ public final class AcPlayer {
 		movement.slotChanged();
 		if (outOfOrder("hotbar change")) return true;
 		return bad;
+	}
+
+	/** A hotbar change right after a hit or use in the same tick: what it's for, going by the items. */
+	private String swapName(int slot) {
+		var inv = conn.player.getInventory();
+		ItemStack from = conn.player.getMainHandItem(), to = inv.getItem(slot);
+		if (from.is(Items.RESPAWN_ANCHOR) || from.is(Items.GLOWSTONE) || to.is(Items.RESPAWN_ANCHOR) || to.is(Items.GLOWSTONE)) return "Anchor Macro";
+		if (from.is(Items.END_CRYSTAL) || to.is(Items.END_CRYSTAL)) return "Auto Crystal";
+		return "Attribute Swap";
 	}
 
 	/** A teleport accept. */
@@ -660,6 +673,7 @@ public final class AcPlayer {
 			if (group.moves == 2) flag(Check.BADPACKETS, extraMoveName(), 1, "two movements in one tick");
 			lateStage();
 		}
+		invMove.moved(p, echo);
 		return movement.move(p, echo);
 	}
 

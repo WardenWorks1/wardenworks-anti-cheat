@@ -25,6 +25,12 @@ import net.minecraft.world.item.equipment.Equippable;
  * hotbar) only with no screen open, and only inside a tick, while clicks come between ticks. So a click after one of
  * those in the same tick, or one of those after a click with no close in between, means the click came with no
  * screen. A click after is refused; a click before gets undone (player inventory only) and the key action dropped.
+ * <p>
+ * Turning: with a screen open the mouse is let go and doesn't turn the player (MouseHandler only turns it while
+ * the mouse is grabbed, and Minecraft.setScreen lets go of it). The rotation the client sends in the tick it opened
+ * the screen is its last one until the screen closes, and the close packet comes before any turn. So a new rotation
+ * after a click with no close in between means no screen was open. Same tick: the clicks get undone. Later: the
+ * player's clicks get refused for the next 5 seconds.
  */
 public final class InvMove {
 	private final AcPlayer ac;
@@ -52,6 +58,18 @@ public final class InvMove {
 		AcPlayer.Group g = ac.group;
 		ServerPlayer pl = ac.player();
 		String type = clickType(p);
+		// the client says a screen is open from here until it closes it
+		if (!open || !openSafe || openSeq != ac.screenSeq()) {
+			open = true;
+			// A client stops ticking its player in a chunk it doesn't have, so a turn from before the screen opened can
+			// still be on its way: only once its chunk got there a tick ago is its last rotation surely sent.
+			openSafe = ac.screensSettled() && chunkOk && hasChunk() && ac.clientLoaded && !ac.awaitingTeleport();
+			openSeq = ac.screenSeq();
+			openType = type;
+		} else if (openType.equals("Inventory Click")) {
+			openType = type;
+		}
+		openTick = ac.clientTicks;
 		if (g.acted != null && !ac.mightBeSpectator()
 				&& ac.flag(Check.INVENTORY, type, 1, "moved items right after " + g.acted + " in the same tick, so no inventory was open")) {
 			pl.containerMenu.sendAllDataToRemote();
@@ -67,6 +85,10 @@ public final class InvMove {
 		if (p.clickType() == ClickType.THROW || p.slotNum() == AbstractContainerMenu.SLOT_CLICKED_OUTSIDE || p.clickType() == ClickType.CLONE) canUndo = false;
 
 		g.clicked = true;
+		if (ac.clientTicks < lockUntil && !ac.mightBeSpectator()) {
+			pl.containerMenu.sendAllDataToRemote();
+			return true;
+		}
 		if (!walking()) return false;
 		if (checkedTick != ac.clientTicks) {
 			checkedTick = ac.clientTicks;
@@ -135,7 +157,69 @@ public final class InvMove {
 		return e == null ? null : e.slot();
 	}
 
+	// ------------------------------------------------------------ turning with a screen open
+
+	/** A click came and no close since: the client claims a screen is open. */
+	private boolean open;
+	/** Every screen change we sent had reached the client before that click. */
+	private boolean openSafe;
+	private int openSeq;
+	private long openTick;
+	private String openType = "";
+	/** The rotation the client last sent. */
+	private float yaw, pitch;
+	private boolean rotationKnown;
+	/** We sent something that turns the player on the client (look at, riding, a teleport of its own entity). */
+	private int turnStamp = -1;
+	private long turnWaitUntil;
+	/** Clicks are refused until this client tick. */
+	private long lockUntil;
+
+	/** At the last tick end the client surely had the chunk it stands in (so it was ticking its player). */
+	private boolean chunkOk;
+
+	private boolean hasChunk() {
+		ServerPlayer pl = ac.player();
+		return ac.world.hasChunk(pl.getBlockX(), pl.getBlockZ());
+	}
+
+	/** The client closed a screen. */
+	public void closed() {
+		open = false;
+	}
+
+	/** We sent a packet that turns the player on the client without a mouse. */
+	public void turnSent() {
+		turnStamp = ac.lag.stamp();
+	}
+
+	/** A movement packet (echo: the answer to a teleport or rotation we sent). */
+	public void moved(net.minecraft.network.protocol.game.ServerboundMovePlayerPacket p, boolean echo) {
+		if (!p.hasRotation()) return;
+		float y = p.getYRot(0), x = p.getXRot(0);
+		boolean turned = rotationKnown && (Math.abs(y - yaw) > 1e-4 || Math.abs(x - pitch) > 1e-4);
+		yaw = y;
+		pitch = x;
+		rotationKnown = true;
+		if (turnStamp >= 0 && ac.lag.has(turnStamp)) {
+			// it turns when it reads that, and sends it with its next tick
+			turnStamp = -1;
+			turnWaitUntil = ac.clientTicks + 2;
+		}
+		if (!turned || echo || !open || !openSafe || openSeq != ac.screenSeq() || ac.mightBeSpectator()) return;
+		// the server turns the player in these, and a vehicle can turn its rider
+		if (turnStamp >= 0 || ac.clientTicks <= turnWaitUntil || ac.awaitingTeleport() || ac.rotationEchoes > 0 || ac.player().isPassenger() || ac.movement.riding()
+				|| !ac.clientLoaded) return;
+		open = false;
+		if (!ac.flag(Check.INVENTORY, openType, 1, "turned after moving items with no close in between, so no inventory was open")) return;
+		lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
+		// the snapshot is from this tick's first click: only good while it's still this tick
+		if (openTick == ac.clientTicks && ac.group.clickOpen) undo();
+		else ac.player().containerMenu.sendAllDataToRemote();
+	}
+
 	public void tickEnd() {
+		chunkOk = hasChunk();
 		if (ac.group.clicked && walking()) streak++;
 		else streak = 0;
 		// The screen lets go of every key when it opens; the "let go" packet can take one more tick.

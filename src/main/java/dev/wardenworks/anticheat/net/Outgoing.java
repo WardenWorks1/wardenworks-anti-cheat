@@ -116,9 +116,16 @@ public final class Outgoing {
 				ac.movement.removed(r.getEntityIds());
 			}
 			case ClientboundMoveEntityPacket m -> ac.entities.move(m);
-			case ClientboundTeleportEntityPacket t -> ac.entities.teleport(t);
+			case ClientboundTeleportEntityPacket t -> {
+				// the client applies it to its own player too, rotation and all (ClientPacketListener.handleTeleportEntity)
+				if (t.id() == self) ac.invMove.turnSent();
+				ac.entities.teleport(t);
+			}
+			case net.minecraft.network.protocol.game.ClientboundPlayerLookAtPacket l -> ac.invMove.turnSent();
 			case ClientboundEntityPositionSyncPacket p -> ac.entities.sync(p);
 			case ClientboundSetPassengersPacket p -> {
+				// getting on turns the player to face where the vehicle faces
+				for (int id : p.getPassengers()) if (id == self) ac.invMove.turnSent();
 				ac.entities.passengers(p);
 				ac.movement.passengersSent(p);
 			}
