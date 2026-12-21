@@ -49,6 +49,8 @@ public final class ClientEntities {
 		final ArrayList<Pos> positions = new ArrayList<>(4);
 		/** Removal sent with this stamp, or -1. */
 		int removedStamp = -1;
+		/** Stamp of its spawn: the client can't have it before the ping just before that is answered. */
+		int spawnStamp;
 		/** Size changes (scale, pose) not confirmed yet: keep the bigger box until then. */
 		int sizeStamp = -1;
 		double bigWidth, bigHeight;
@@ -89,6 +91,7 @@ public final class ClientEntities {
 	}
 
 	public void clear() {
+		clearStamp = ac.lag.stamp();
 		map.clear();
 		gone.clear();
 		unconfirmed.clear();
@@ -104,6 +107,19 @@ public final class ClientEntities {
 	public boolean known(int id) {
 		Tracked t = map.get(id);
 		return t != null;
+	}
+
+	/** The respawn that last cleared the list: the client may still have the old world's entities until it has it. */
+	private int clearStamp = -1;
+
+	/**
+	 * The last ping sent before this entity's spawn went out. Until that ping is answered the client can't have the
+	 * entity. -1 if we can't tell (not tracked, a respawn on its way, nothing pinged before it).
+	 */
+	public int spawnPing(int id) {
+		Tracked t = map.get(id);
+		if (t == null || !complete || t.spawnStamp <= 0 || clearStamp >= 0 && !ac.lag.has(clearStamp)) return -1;
+		return t.spawnStamp - 1;
 	}
 
 	public boolean surelyGone(int id) {
@@ -178,6 +194,9 @@ public final class ClientEntities {
 		Vec3 v = new Vec3(p.getX(), p.getY(), p.getZ());
 		t.codec.setBase(v);
 		moved(t, v);
+		// sent again before the client surely let go of the old one: it may still have that one
+		Tracked old = map.get(p.getId());
+		t.spawnStamp = old != null ? old.spawnStamp : t.positions.get(0).stamp;
 		map.put(p.getId(), t);
 		gone.remove(p.getId());
 		if (AntiCheat.server != null) {

@@ -65,6 +65,17 @@ public final class Lag {
 		return confirmed;
 	}
 
+	/** Pings the last pong went past without an answer of their own (lost or held back): [from, to). */
+	private int skippedFrom, skippedTo;
+
+	/**
+	 * Did the last pong go past this ping without an answer for it? Then we can't tell when the client got it. Only
+	 * meant for pings that pong just confirmed.
+	 */
+	public boolean skipped(int index) {
+		return index - skippedFrom >= 0 && index - skippedTo < 0;
+	}
+
 	public int sent() {
 		return sent;
 	}
@@ -124,6 +135,8 @@ public final class Lag {
 			return true;
 		}
 		long[] p = null;
+		skippedFrom = confirmed;
+		skippedTo = confirmed + skip;
 		for (int i = 0; i <= skip; i++) {
 			p = pending.poll();
 			confirmed++;

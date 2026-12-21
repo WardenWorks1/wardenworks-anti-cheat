@@ -139,6 +139,8 @@ final class Bot {
 		int pauseAfterSetback;
 		/** Keeps its own rotation when a teleport sets one. */
 		boolean noRotate;
+		/** Sees every packet from the server as it's read, before the bot handles it (cheats that react to packets). */
+		@Nullable java.util.function.BiConsumer<Bot, Packet<?>> onPacket;
 	}
 
 	final String name;
@@ -570,6 +572,7 @@ final class Bot {
 	}
 
 	private void handle(Packet<?> packet) {
+		if (cheats.onPacket != null && !(packet instanceof ClientboundBundlePacket)) cheats.onPacket.accept(this, packet);
 		switch (packet) {
 			case ClientboundBundlePacket b -> {
 				for (Packet<?> sub : b.subPackets()) handle(sub);
@@ -953,6 +956,11 @@ final class Bot {
 		if (menuId < 0) return;
 		send(new net.minecraft.network.protocol.game.ServerboundContainerClosePacket(menuId));
 		menuId = -1;
+	}
+
+	/** The next block change sequence number, for packets a script builds itself. */
+	int nextSeq() {
+		return ++seq;
 	}
 
 	void slot(int slot) {

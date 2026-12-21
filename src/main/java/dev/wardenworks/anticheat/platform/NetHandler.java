@@ -220,10 +220,18 @@ public final class NetHandler extends ChannelDuplexHandler {
 		if (packet instanceof ClientboundPingPacket ping && ping.getId() == PLACEHOLDER) {
 			return new Packet<?>[] {new ClientboundPingPacket(nextPing())};
 		}
+		// An end crystal gets a ping right before and right after it. The one before tells a hit on it that came before
+		// the client could have it (ID predict); the one after usually gets read with it, so a cheat that breaks it the
+		// moment it shows up answers that ping after the hit (see checks/Pvp). A totem pop gets one after it too, for auto
+		// totems that swap the moment it pops.
+		boolean crystal = spawnsCrystal(packet);
 		// a ping right before a push, so we know the client can't have the push before that pong
-		Packet<?> before = pushesSelf(packet) ? new ClientboundPingPacket(nextPing()) : null;
+		Packet<?> before = crystal || pushesSelf(packet) ? new ClientboundPingPacket(nextPing()) : null;
 		out.add(packet);
-		return before == null ? new Packet<?>[] {packet} : new Packet<?>[] {before, packet};
+		Packet<?> after = crystal || popsTotem(packet) ? new ClientboundPingPacket(nextPing()) : null;
+		if (before == null && after == null) return new Packet<?>[] {packet};
+		if (after == null) return new Packet<?>[] {before, packet};
+		return before == null ? new Packet<?>[] {packet, after} : new Packet<?>[] {before, packet, after};
 	}
 
 	/** For a connection with no real network (the self test's bots): our handler without a pipeline. */
@@ -238,6 +246,22 @@ public final class NetHandler extends ChannelDuplexHandler {
 		out.add(new PingOut(index, System.nanoTime()));
 		pingsOut = index + 1;
 		return Lag.ID_BASE | (index & 0xFFFF);
+	}
+
+	private static boolean spawnsCrystal(Packet<?> p) {
+		if (p instanceof ClientboundAddEntityPacket a) return a.getType() == net.minecraft.world.entity.EntityType.END_CRYSTAL;
+		if (p instanceof ClientboundBundlePacket b) {
+			for (Packet<?> sub : b.subPackets()) if (spawnsCrystal(sub)) return true;
+		}
+		return false;
+	}
+
+	private static boolean popsTotem(Packet<?> p) {
+		if (p instanceof net.minecraft.network.protocol.game.ClientboundEntityEventPacket e) return e.getEventId() == net.minecraft.world.entity.EntityEvent.PROTECTED_FROM_DEATH;
+		if (p instanceof ClientboundBundlePacket b) {
+			for (Packet<?> sub : b.subPackets()) if (popsTotem(sub)) return true;
+		}
+		return false;
 	}
 
 	private boolean pushesSelf(Packet<?> p) {

@@ -117,7 +117,9 @@ public final class Combat {
 		boolean order = false;
 		boolean shield = ac.player().getOffhandItem().is(net.minecraft.world.item.Items.SHIELD) || ac.player().getMainHandItem().is(net.minecraft.world.item.Items.SHIELD);
 		if (g.used != null) {
-			order = ac.wrongOrder(shield ? "Auto Block" : "Multitask", "hit right after " + g.used + " in the same tick");
+			// placing a crystal and breaking it in one tick: the hit can't have come from the same pick
+			boolean crystal = dev.wardenworks.anticheat.platform.V.level(ac.player()).getEntityOrPart(targetId(p)) instanceof net.minecraft.world.entity.boss.enderdragon.EndCrystal;
+			order = ac.wrongOrder(shield ? "Auto Block" : crystal ? "Auto Crystal" : "Multitask", "hit right after " + g.used + " in the same tick");
 		} else if (g.released) {
 			order = ac.wrongOrder(shield ? "Auto Block" : "Multitask", "hit right after letting go of an item in the same tick");
 		} else if (g.stoppedDigging) {
@@ -145,7 +147,7 @@ public final class Combat {
 		int tracked = target instanceof EnderDragonPart part ? part.parentMob.getId() : id;
 		if (ac.entities.complete && !ac.entities.known(tracked)) {
 			String what = ac.entities.surelyGone(tracked) ? "an entity that was already gone" : "an entity the client was never sent";
-			drop |= cancel(Check.GHOST, "Kill Aura", 1, "hit " + what + " (" + name(target) + ")");
+			drop |= cancel(Check.GHOST, target instanceof net.minecraft.world.entity.boss.enderdragon.EndCrystal ? "Auto Crystal" : "Kill Aura", 1, "hit " + what + " (" + name(target) + ")");
 		}
 		if (ac.mightBeSpectator()) return drop;
 		drop |= locked();

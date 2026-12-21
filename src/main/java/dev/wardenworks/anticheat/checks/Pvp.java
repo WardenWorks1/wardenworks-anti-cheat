@@ -1,0 +1,277 @@
+package dev.wardenworks.anticheat.checks;
+
+import dev.wardenworks.anticheat.core.AcPlayer;
+import dev.wardenworks.anticheat.core.AntiCheat;
+import dev.wardenworks.anticheat.core.Check;
+import java.util.ArrayList;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.ServerboundPongPacket;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ServerboundInteractPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
+import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
+import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
+import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
+//#if MC >= 1.21.11
+import net.minecraft.world.entity.boss.enderdragon.EnderDragonPart;
+//#else
+import net.minecraft.world.entity.boss.EnderDragonPart;
+//#endif
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.RespawnAnchorBlock;
+import net.minecraft.world.phys.BlockHitResult;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * Crystal pvp, anchor and other fight cheats that do what a vanilla client can't.
+ * <p>
+ * One target a tick: the client picks what it looks at once at the start of each tick (GameRenderer.pick in
+ * Minecraft.tick), and every hit and right click in that tick goes to that one pick. So in one tick it never clicks
+ * two different blocks, a block and an entity, or two different entities (a hit and a click on the same one is fine).
+ * Auto crystal (break and place at once), anchor macros (place and charge at once) and multi place mods do.
+ * <p>
+ * Hit before spawn: the client only hits entities it has. Every entity has a ping sent right before its spawn, and the
+ * client answers that ping before it reads the spawn. A hit that comes before that answer was on an entity the client
+ * didn't have yet (ID predict: guessing the id of the crystal it just placed). The hit is cancelled right away, and
+ * flagged once the answer shows the ping wasn't just lost.
+ * <p>
+ * Answer after an action: the client reads packets, and answers pings, only between ticks. Hits, uses, digging, hand
+ * swaps and hotbar changes only come from inside a tick. So a ping answered after one of those in the same tick means
+ * the action came from a packet handler: a cheat that reacts the moment a crystal spawns or a totem pops. Crystal
+ * spawns and totem pops get a ping right after them (see NetHandler), so that answer comes right away.
+ * <p>
+ * Every flag here also refuses the player's hits, entity and block clicks, item uses and hand swaps for 5 seconds.
+ */
+public final class Pvp {
+	private record Suspect(int ping, boolean crystal, String detail) {
+	}
+
+	private final AcPlayer ac;
+	/** This tick: the first entity hit or clicked (a dragon's part counts as the dragon), and what it was. */
+	private int entity = -1;
+	private boolean entityCrystal;
+	private String entityName = "";
+	/** This tick: the first block clicked. */
+	private @Nullable BlockHitResult block;
+	private boolean blockAnchor;
+	/** This tick: the first action that only comes from inside a tick, and what cheat it would be. */
+	private @Nullable String act;
+	private String actKind = "";
+	private boolean pongChecked;
+	/** Hits, clicks, uses and hand swaps are refused until this client tick. */
+	private long lockUntil;
+	/** Hits on entities whose spawn ping wasn't answered yet: flagged once it is, unless it got lost. */
+	private final ArrayList<Suspect> suspects = new ArrayList<>(2);
+
+	public Pvp(AcPlayer ac) {
+		this.ac = ac;
+	}
+
+	private boolean locked() {
+		return ac.clientTicks < lockUntil && !ac.mightBeSpectator();
+	}
+
+	private void lock() {
+		lockUntil = ac.clientTicks + Combat.LOCK_TICKS;
+		ac.combat.lock();
+	}
+
+	/** Would a flag on this check be acted on (not off, silent or exempt)? */
+	private boolean acts(Check c) {
+		return ac.on(c) && !AntiCheat.config.quiet(c.id) && AntiCheat.config.cancelBadHits;
+	}
+
+	// ------------------------------------------------------------ every packet
+
+	/** Every incoming packet, before the checks that handle it. */
+	public void seen(Packet<?> p) {
+		if (p instanceof ServerboundPongPacket) {
+			if (act == null || pongChecked) return;
+			pongChecked = true;
+			if (!ac.mightBeSpectator() && ac.flag(Check.ORDER, actKind, 1, "answered a ping right after " + act + " in the same tick, so that came from a packet handler, not the keys")) lock();
+			return;
+		}
+		ServerPlayer pl = ac.player();
+		if (p instanceof ServerboundInteractPacket || Combat.isAttack(p)) {
+			Entity e = level().getEntityOrPart(Combat.targetId(p));
+			acted(Combat.isAttack(p) ? "a hit" : "an entity click", e instanceof EndCrystal ? "Auto Crystal" : null);
+		} else if (p instanceof ServerboundUseItemOnPacket u) {
+			acted("a block click", kind(pl.getItemInHand(u.getHand()), u.getHitResult().getBlockPos()));
+		} else if (p instanceof ServerboundUseItemPacket u) {
+			acted("an item use", null);
+		} else if (p instanceof ServerboundPlayerActionPacket a) {
+			switch (a.getAction()) {
+				// the client drops items from screens too (creative inventory)
+				case DROP_ITEM, DROP_ALL_ITEMS -> {
+				}
+				case SWAP_ITEM_WITH_OFFHAND -> acted("swapping hands", pl.getMainHandItem().is(Items.TOTEM_OF_UNDYING) || pl.getOffhandItem().is(Items.TOTEM_OF_UNDYING) ? "Auto Totem" : null);
+				case RELEASE_USE_ITEM -> acted("letting go of an item", null);
+				default -> acted("digging", null);
+			}
+		} else if (p instanceof ServerboundSetCarriedItemPacket s) {
+			int slot = s.getSlot();
+			boolean totem = slot >= 0 && slot < 9 && pl.getInventory().getItem(slot).is(Items.TOTEM_OF_UNDYING);
+			acted("a hotbar change", totem ? "Auto Totem" : null);
+		}
+	}
+
+	private ServerLevel level() {
+		return dev.wardenworks.anticheat.platform.V.level(ac.player());
+	}
+
+	private void acted(String what, @Nullable String kind) {
+		if (act == null) {
+			act = what;
+			actKind = kind != null ? kind : "Packet Order";
+		} else if (kind != null && actKind.equals("Packet Order")) {
+			actKind = kind;
+		}
+	}
+
+	/** What a block click with this item on this block looks like it's for, or null if nothing special. */
+	private @Nullable String kind(ItemStack held, BlockPos pos) {
+		if (held.is(Items.END_CRYSTAL)) return "Auto Crystal";
+		if (held.is(Items.RESPAWN_ANCHOR) || held.is(Items.GLOWSTONE) || anchorAt(pos)) return "Anchor Macro";
+		return null;
+	}
+
+	private boolean anchorAt(BlockPos pos) {
+		ServerLevel level = level();
+		return level.isLoaded(pos) && level.getBlockState(pos).getBlock() instanceof RespawnAnchorBlock;
+	}
+
+	// ------------------------------------------------------------ hits and entity clicks
+
+	/** An entity hit or click (after Combat looked at it). Returns true to drop it. */
+	public boolean entity(Packet<?> p) {
+		if (ac.mightBeSpectator()) return false;
+		boolean attack = Combat.isAttack(p);
+		int id = Combat.targetId(p);
+		Entity target = level().getEntityOrPart(id);
+		int tracked = target instanceof EnderDragonPart part ? part.parentMob.getId() : id;
+		boolean crystal = target instanceof EndCrystal;
+		String name = target == null ? "entity " + id : Combat.name(target);
+		boolean drop = false;
+		// Hits after a click (on a block or another entity) are Combat's (hits come before uses), and so are two hits.
+		if (!attack) {
+			String bad = null;
+			if (block != null) bad = "clicked " + name + " right after clicking a block in the same tick";
+			else if (entity != -1 && entity != tracked) bad = "clicked " + name + " right after " + entityName + " in the same tick";
+			if (bad != null) {
+				String kind = crystal || entityCrystal ? "Auto Crystal" : blockAnchor ? "Anchor Macro" : "Multitask";
+				if (ac.flag(Check.ORDER, kind, 1, bad + ", but a tick only ever aims at one thing")) {
+					lock();
+					drop = true;
+				}
+			}
+		}
+		if (entity == -1) {
+			entity = tracked;
+			entityCrystal = crystal;
+			entityName = name;
+		}
+
+		// The client didn't have it yet. Unknown ones are left to vanilla (it ignores them; plugins' fake NPCs use those).
+		int q = target == null ? -1 : ac.entities.spawnPing(tracked);
+		if (q >= 0 && !ac.lag.has(q)) {
+			if (suspects.size() < 8 && suspects.stream().noneMatch(s -> s.ping == q)) {
+				suspects.add(new Suspect(q, crystal, (attack ? "hit " : "clicked ") + name + " before the client could have it (it hadn't answered the ping sent right before it)"));
+			}
+			drop |= acts(Check.GHOST);
+		}
+		if (locked() && AntiCheat.config.cancelBadHits) drop = true;
+		return drop;
+	}
+
+	/** Pongs confirmed more pings: a suspect whose spawn ping got its own answer was a hit on an entity not there yet. */
+	public void confirmed() {
+		if (suspects.isEmpty()) return;
+		for (int i = 0; i < suspects.size(); i++) {
+			Suspect s = suspects.get(i);
+			if (!ac.lag.has(s.ping)) continue;
+			suspects.remove(i--);
+			// a later answer went past it: it got lost or held back, so we can't tell when the client got the spawn
+			if (ac.lag.skipped(s.ping) || ac.mightBeSpectator()) continue;
+			if (ac.flag(Check.GHOST, s.crystal ? "Auto Crystal" : "Kill Aura", 1, s.detail)) lock();
+		}
+	}
+
+	// ------------------------------------------------------------ block clicks, uses, hand swaps
+
+	/** A block click. {@code dropped}: an earlier check already refused it. Returns true to drop it. */
+	public boolean useItemOn(ServerboundUseItemOnPacket p, boolean dropped) {
+		if (ac.mightBeSpectator()) return false;
+		BlockHitResult hit = p.getHitResult();
+		ItemStack held = ac.player().getItemInHand(p.getHand());
+		String kind = kind(held, hit.getBlockPos());
+		String bad = null;
+		if (entity != -1) {
+			bad = "clicked a block right after " + entityName + " in the same tick";
+			if (kind == null) kind = entityCrystal ? "Auto Crystal" : "Multitask";
+		} else if (block != null && !same(block, hit)) {
+			bad = "clicked two different blocks in one tick (" + block.getBlockPos().toShortString() + ", " + hit.getBlockPos().toShortString() + ")";
+			if (kind == null) kind = blockAnchor ? "Anchor Macro" : "Multi Place";
+		}
+		if (block == null) {
+			block = hit;
+			blockAnchor = "Anchor Macro".equals(kind);
+		}
+		if (bad != null && ac.flag(Check.ORDER, kind, 1, bad + ", but a tick only ever aims at one thing")) {
+			lock();
+			return dropped || refuse(p);
+		}
+		if (locked()) return dropped || refuse(p);
+		return false;
+	}
+
+	/** Same spot the client's one pick per tick gives (the packet keeps the spot as floats). */
+	private static boolean same(BlockHitResult a, BlockHitResult b) {
+		return a.getBlockPos().equals(b.getBlockPos()) && a.getDirection() == b.getDirection() && a.getLocation().distanceToSqr(b.getLocation()) < 1e-10;
+	}
+
+	/** Gives the client the real blocks and items back. */
+	private boolean refuse(ServerboundUseItemOnPacket p) {
+		ServerPlayer pl = ac.player();
+		ServerLevel level = level();
+		BlockHitResult hit = p.getHitResult();
+		ac.conn.ackBlockChangesUpTo(p.getSequence());
+		BlockPos pos = hit.getBlockPos();
+		for (BlockPos q : new BlockPos[] {pos, pos.relative(hit.getDirection())}) {
+			if (level.isLoaded(q)) ac.conn.send(new ClientboundBlockUpdatePacket(level, q));
+		}
+		pl.containerMenu.sendAllDataToRemote();
+		return true;
+	}
+
+	/** An item use (right click with no target). Returns true to drop it. */
+	public boolean useItem(ServerboundUseItemPacket p) {
+		if (!locked()) return false;
+		ac.conn.ackBlockChangesUpTo(p.getSequence());
+		ac.player().containerMenu.sendAllDataToRemote();
+		return true;
+	}
+
+	/** Digging, letting go, swapping hands, dropping. Returns true to drop it. */
+	public boolean action(ServerboundPlayerActionPacket p) {
+		if (p.getAction() != ServerboundPlayerActionPacket.Action.SWAP_ITEM_WITH_OFFHAND || !locked()) return false;
+		ac.player().containerMenu.sendAllDataToRemote();
+		return true;
+	}
+
+	public void tickEnd() {
+		entity = -1;
+		entityCrystal = false;
+		entityName = "";
+		block = null;
+		blockAnchor = false;
+		act = null;
+		actKind = "";
+		pongChecked = false;
+	}
+}
