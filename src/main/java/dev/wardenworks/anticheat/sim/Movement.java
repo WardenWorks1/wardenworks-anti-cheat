@@ -1078,7 +1078,7 @@ public final class Movement {
 		boolean exact = bestOff <= MATCH;
 		// letting go of jump zeroes the timer, and a jump sets it to 10: either way we're in step again
 		if (jumpUnsure && exact && (!input.jump() || s.jumpDelay() == 10)) jumpUnsure = false;
-		double excess = exact ? 0 : excess(claimed, pred, bestOff, allow);
+		double excess = exact ? 0 : excess(claimed, pred, before, bestOff, allow);
 		checkedTicks++;
 		if (exact) exactTicks++;
 		boolean drop = false;
@@ -1184,8 +1184,10 @@ public final class Movement {
 	private static final double PUSH_SLACK = 0.03;
 	/** How much slower than we think the client may fall each tick, mid-air, without it counting. */
 	private static final double FALL_SHORT_SLACK = 0.01;
+	/** How much less far than we think the client may walk each tick, on the ground with nothing pushing it. */
+	private static final double WALK_SHORT_SLACK = 0.04;
 
-	private double excess(@Nullable Vec3 claimed, Vec3 pred, double off, double allow) {
+	private double excess(@Nullable Vec3 claimed, Vec3 pred, Vec3 before, double off, double allow) {
 		// no position in the packet: it says it stayed where it was last
 		Vec3 at = claimed != null ? claimed : clientLast;
 		if (at == null) return off - allow;
@@ -1195,6 +1197,19 @@ public final class Movement {
 		if (claimed != null && d.y > 0 && sim != null && !sim.onGround() && sim.getDeltaMovement().y < 0) {
 			d = new Vec3(d.x, Math.max(0, d.y - FALL_SHORT_SLACK), d.z);
 			off = d.length();
+		}
+		// Walking a hair less far than we think, on the ground with nothing pushing: a little room each tick. Going
+		// slower gets a cheat nothing, and stopping at an edge (safe walk) gets no room. Misses of 0.04 flagged Movement.
+		if (claimed != null && allowSide <= 0 && sim != null && sim.onGround() && !sim.isInWater() && !sim.isInLava() && !sim.isFallFlying()) {
+			double px = pred.x - before.x, pz = pred.z - before.z, len = Math.sqrt(px * px + pz * pz);
+			if (len > 1e-4) {
+				double ux = px / len, uz = pz / len, behind = -(d.x * ux + d.z * uz);
+				if (behind > 0 && !atEdge(sim, at, pred)) {
+					double cut = Math.min(behind, WALK_SHORT_SLACK);
+					d = new Vec3(d.x + ux * cut, d.y, d.z + uz * cut);
+					off = d.length();
+				}
+			}
 		}
 		if (allowSide <= 0) return off - allow;
 		// A little room any way while something pushes: the client sees mobs a bit off from where we think, and the
