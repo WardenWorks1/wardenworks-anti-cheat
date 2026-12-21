@@ -247,6 +247,7 @@ public final class ClientWorld {
 	}
 
 	public void confirmed(int confirmed) {
+		ac.border.confirmed();
 		pending.confirmed(ac.lag, null);
 		// sent with the next broadcast (then it's in pending); anything older was folded into a chunk or never sent
 		if (!unsent.isEmpty()) {

@@ -539,6 +539,11 @@ final class Bot {
 		ticks++;
 	}
 
+	/** The world border it was sent (size 0: none yet, then it has the world's). */
+	private double borderX, borderZ, borderSize;
+	/** It has no border at all, and the server doesn't know. */
+	boolean noBorder;
+
 	private void moveTick(SimPlayer s) {
 		body.equipment(player);
 		body.using(using && !cheats.noSlow, useStack);
@@ -555,6 +560,9 @@ final class Bot {
 		boolean groundBefore = s.onGround();
 		if (cheats.beforeTick != null && ticks - lastTeleportTick > cheats.pauseAfterSetback) cheats.beforeTick.accept(this);
 		swapStale();
+		s.border = noBorder ? dev.wardenworks.anticheat.world.ClientBorder.NONE : borderSize <= 0 ? null : new double[] {Math.floor(borderX - borderSize / 2),
+				Math.floor(borderZ - borderSize / 2), Math.ceil(borderX + borderSize / 2), Math.ceil(borderZ + borderSize / 2)};
+		if (java.util.Arrays.equals(s.border, dev.wardenworks.anticheat.world.ClientBorder.of(s.level()))) s.border = null;
 		try {
 			body.tick();
 		} finally {
@@ -801,6 +809,16 @@ final class Bot {
 					deadTicks = 0;
 				}
 			}
+			case net.minecraft.network.protocol.game.ClientboundInitializeBorderPacket w -> {
+				borderX = w.getNewCenterX();
+				borderZ = w.getNewCenterZ();
+				borderSize = w.getNewSize();
+			}
+			case net.minecraft.network.protocol.game.ClientboundSetBorderCenterPacket w -> {
+				borderX = w.getNewCenterX();
+				borderZ = w.getNewCenterZ();
+			}
+			case net.minecraft.network.protocol.game.ClientboundSetBorderSizePacket w -> borderSize = w.getSize();
 			case ClientboundRespawnPacket r -> {
 				// a new world only when the dimension changes; otherwise the client keeps its chunks
 				if (dimension != null && r.commonPlayerSpawnInfo().dimension() != dimension) chunksGot.clear();

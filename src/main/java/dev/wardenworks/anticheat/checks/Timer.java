@@ -18,6 +18,8 @@ public final class Timer {
 	/** How much lag can be made up for at most, and always. */
 	static final long BANK_STALL = 3_000_000_000L;
 	static final long BANK_IDLE = 250_000_000L;
+	/** After its game froze, a vanilla client runs up to this many of the missed ticks at once (it answers our pings first). */
+	static final int CATCH_UP = 10;
 	/**
 	 * Ticks after starting where we only learn. The first tick end may come in late (a lag spike while joining),
 	 * and every tick after it would then look early. So for a while the clock follows the earliest arrivals.
@@ -93,7 +95,7 @@ public final class Timer {
 		clock += tickNanos;
 		if (gap > 100_000_000L) {
 			long behind = arrival - clock, held = answered == 0 ? behind : Math.min(behind, arrival - answered);
-			bank = Math.clamp(answered == 0 ? BANK_STALL : arrival - answered, BANK_IDLE, BANK_STALL);
+			bank = Math.clamp(answered == 0 ? BANK_STALL : arrival - answered + Math.min(gap, CATCH_UP * tickNanos), BANK_IDLE, BANK_STALL);
 			if (behind > bank) {
 				clock = arrival - bank;
 				spare = Math.min(SPARE_MAX, spare + Math.max(0, held - bank));

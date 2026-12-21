@@ -89,6 +89,7 @@ public final class Outgoing {
 			case ClientboundRespawnPacket p -> {
 				ac.gameMode.sent(p.commonPlayerSpawnInfo().gameType(), ac.lag.stamp());
 				ac.respawnSent();
+				ac.border.clear();
 				ac.entities.clear();
 				ac.world.clear();
 			}
@@ -211,6 +212,10 @@ public final class Outgoing {
 			case ClientboundLevelChunkWithLightPacket ch -> ac.world.chunk(ch.getX(), ch.getZ());
 			case ClientboundForgetLevelChunkPacket f -> ac.world.forget(dev.wardenworks.anticheat.platform.V.x(f.pos()), dev.wardenworks.anticheat.platform.V.z(f.pos()));
 			case ClientboundBlockChangedAckPacket a -> ac.world.ack(a.sequence());
+			case net.minecraft.network.protocol.game.ClientboundInitializeBorderPacket b -> ac.border.sent(b);
+			case net.minecraft.network.protocol.game.ClientboundSetBorderCenterPacket b -> ac.border.sent(b);
+			case net.minecraft.network.protocol.game.ClientboundSetBorderSizePacket b -> ac.border.sent(b);
+			case net.minecraft.network.protocol.game.ClientboundSetBorderLerpSizePacket b -> ac.border.sent(b);
 			default -> {
 			}
 		}

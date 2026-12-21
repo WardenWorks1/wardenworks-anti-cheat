@@ -45,6 +45,7 @@ public final class AcPlayer {
 	public final Timer timer = new Timer(this);
 	public final ClientEntities entities = new ClientEntities(this);
 	public final ClientWorld world = new ClientWorld(this);
+	public final dev.wardenworks.anticheat.world.ClientBorder border = new dev.wardenworks.anticheat.world.ClientBorder(this);
 	public final Combat combat = new Combat(this);
 	/** Made in the constructor: it reads the player, which field initializers can't see yet. */
 	public final Movement movement;

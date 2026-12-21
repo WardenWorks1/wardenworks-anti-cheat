@@ -524,7 +524,59 @@ public final class SimPlayer extends Player {
 			wanted = stuckSpeedMultiplier.lengthSqr() > 1.0E-7 ? delta.multiply(stuckSpeedMultiplier) : delta;
 			swam = isInWater() || isInLava();
 		}
+		if (border == null) super.move(type, delta);
+		else moveOwnBorder(type, delta);
+	}
+
+	/** The world border walls it runs into instead of the level's: min x, min z, max x, max z. Null for the level's. */
+	public double @Nullable [] border;
+
+	/** A move that goes on past the level's border, and stops at our own. */
+	private void moveOwnBorder(net.minecraft.world.entity.MoverType type, Vec3 delta) {
+		boolean stuck = stuckSpeedMultiplier.lengthSqr() > 1.0E-7;
+		Vec3 from = position(), v = stuck ? Vec3.ZERO : getDeltaMovement(), want = stuck ? delta.multiply(stuckSpeedMultiplier) : delta;
+		AABB was = getBoundingBox();
 		super.move(type, delta);
+		Vec3 now = getDeltaMovement();
+		double[] w = border, lv = dev.wardenworks.anticheat.world.ClientBorder.of(level());
+		double vx = now.x, vz = now.z;
+		boolean changed = false;
+		double x = pastWall(want.x - (getX() - from.x), getBoundingBox().minX, getBoundingBox().maxX, lv[0], lv[2]);
+		if (x != 0 && noBlocks(getBoundingBox().expandTowards(x, 0, 0))) {
+			setPos(getX() + x, getY(), getZ());
+			vx = v.x;
+			changed = true;
+		}
+		double z = pastWall(want.z - (getZ() - from.z), getBoundingBox().minZ, getBoundingBox().maxZ, lv[1], lv[3]);
+		if (z != 0 && noBlocks(getBoundingBox().expandTowards(0, 0, z))) {
+			setPos(getX(), getY(), getZ() + z);
+			vz = v.z;
+			changed = true;
+		}
+		// a border only stops what's inside of it
+		boolean in = was.minX >= w[0] - 1.0E-6 && was.maxX <= w[2] + 1.0E-6 && was.minZ >= w[1] - 1.0E-6 && was.maxZ <= w[3] + 1.0E-6;
+		AABB b = getBoundingBox();
+		if (in) {
+			double dx = b.minX < w[0] ? w[0] - b.minX : b.maxX > w[2] ? w[2] - b.maxX : 0;
+			double dz = b.minZ < w[1] ? w[1] - b.minZ : b.maxZ > w[3] ? w[3] - b.maxZ : 0;
+			if (dx != 0 || dz != 0) setPos(getX() + dx, getY(), getZ() + dz);
+			if (dx != 0) vx = 0;
+			if (dz != 0) vz = 0;
+			changed |= dx != 0 || dz != 0;
+		}
+		if (!changed) return;
+		setDeltaMovement(vx, now.y, vz);
+		horizontalCollision = Math.abs(want.x - (getX() - from.x)) > 1.0E-5 || Math.abs(want.z - (getZ() - from.z)) > 1.0E-5;
+		if (!horizontalCollision) minorHorizontalCollision = false;
+	}
+
+	/** What's left of a move that ended right at a border wall, 0 if it didn't. */
+	private static double pastWall(double left, double min, double max, double low, double high) {
+		return left < -1.0E-7 && Math.abs(min - low) < 1.0E-5 || left > 1.0E-7 && Math.abs(max - high) < 1.0E-5 ? left : 0;
+	}
+
+	private boolean noBlocks(AABB box) {
+		return !level().getBlockCollisions(this, box.deflate(1.0E-6)).iterator().hasNext();
 	}
 
 	/**

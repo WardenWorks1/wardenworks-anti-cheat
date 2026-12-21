@@ -134,7 +134,7 @@ public final class Config {
 				  "silent": %s,
 
 				  // Staff alerts in chat. Needs op or the wardenworks.anticheat.alerts permission.
-				  // Everyone can turn their own alerts off with /anticheat alerts.
+				  // Everyone can turn them off for themselves with /anticheat flags off.
 				  "alerts": %s,
 
 				  // Bad movement gets put back to where a normal client would be.

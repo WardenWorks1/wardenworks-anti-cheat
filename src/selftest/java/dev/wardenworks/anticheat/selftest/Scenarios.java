@@ -46,7 +46,53 @@ final class Scenarios {
 		Others.add(l);
 		CpvpScenarios.add(l);
 		Load.add(l);
+		// last: it puts the world border right through its own patch, with all the others inside
+		l.add(new Scenario("border", 260, Scenarios::border));
 		return l;
+	}
+
+	/** Players at the world border, some with another border on their screen than the server's (flagged Speed on a live server). */
+	private static void border(Run r) {
+		int wall = r.at(6, 0, 0).getX();
+		var wb = r.level.getWorldBorder();
+		wb.setCenter(wall - 1_000_000.0, 0.0);
+		wb.setSize(2_000_000.0);
+		Bot.Script run = (b, t) -> {
+			boolean to = t % 90 < 55;
+			b.yaw = to ? -90 + (t / 90) * 12 : 90;
+			b.press(true, false, false, false, to && t % 180 < 90, false, to);
+		};
+		// a plugin showed it a huge one
+		Bot hidden = r.bot("hidden", 0.5, 0, 0.5, -90, 130, 20);
+		hidden.script = (b, t) -> {
+			if (t == 5) b.player.connection.send(new net.minecraft.network.protocol.game.ClientboundInitializeBorderPacket(new net.minecraft.world.level.border.WorldBorder()));
+			run.tick(b, t);
+		};
+		// the same, but we never saw that packet
+		Bot unseen = r.bot("unseen", 0.5, 0, 5.5, -90, 130, 20);
+		unseen.noBorder = true;
+		unseen.script = run;
+		Bot normal = r.bot("normal", 0.5, 0, -4.5, -90, 60, 15);
+		normal.script = run;
+		// a small one around just this player, the server has nothing there
+		Bot own = r.bot("own", -9.5, 0, 0.5, -90, 60, 15);
+		own.script = (b, t) -> {
+			if (t == 5 || t == 130) {
+				var small = new net.minecraft.world.level.border.WorldBorder();
+				small.setCenter(r.at(-10, 0, 0).getX() + 0.5, r.at(0, 0, 0).getZ() + 0.5);
+				small.setSize(t == 5 ? 6 : 9);
+				b.player.connection.send(new net.minecraft.network.protocol.game.ClientboundInitializeBorderPacket(small));
+			}
+			b.yaw = t % 90 < 45 ? -70 : 60;
+			b.press(true, false, false, false, t % 180 < 90, false, true);
+		};
+		// no free pass for a cheat right next to the wall
+		Bot cheat = r.bot("cheat", 5.6, 0, 11.5, 0, 60, 15);
+		cheat.expect = "Speed";
+		cheat.noBorder = true;
+		cheat.script = (b, t) -> b.press(true, false, false, false, false, false, true);
+		speed(cheat, 1.35, 10);
+		for (Bot b : new Bot[] {hidden, unseen, normal, cheat}) r.check(() -> b.player.getX() > wall - 0.29 ? b.name + " got through the border" : null);
 	}
 
 	// ------------------------------------------------------------ legit players

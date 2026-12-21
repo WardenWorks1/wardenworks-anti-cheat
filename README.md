@@ -34,7 +34,7 @@ Mods that swap totems or armor with no inventory open will get flagged. Put `"In
 
 ## Commands
 
-- `/anticheat alerts`: turn your alerts on or off
+- `/anticheat flags off`: stop seeing flags in chat, only for you. `/anticheat flags on` brings them back
 - `/anticheat flagged`: menu with everyone who got flagged lately and when. Filter by time and type of check. Click a head for their last flags, right click for info, shift click to teleport to them. Kept for 7 days in `logs/wardenworks-anti-cheat/flagged.json`.
 - `/anticheat info <player>`: ping, violations, what the movement check sees
 - `/anticheat debug <player>`: shows that player's checks in your action bar

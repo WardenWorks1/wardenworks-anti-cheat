@@ -19,10 +19,10 @@ import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
-/** /anticheat alerts | flagged | info <player> | debug <player> | checks | reload */
+/** /anticheat flags on|off | flagged | info <player> | debug <player> | checks | reload */
 public final class AntiCheatCommand {
 	static final String ADMIN = "wardenworks.anticheat.admin";
-	private static final List<String> SUBS = List.of("alerts", "flagged", "info", "debug", "checks", "reload");
+	private static final List<String> SUBS = List.of("flags", "alerts", "flagged", "info", "debug", "checks", "reload");
 
 	private AntiCheatCommand() {
 	}
@@ -35,10 +35,17 @@ public final class AntiCheatCommand {
 		}
 		String sub = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
 		switch (sub) {
-			case "alerts" -> {
+			// "alerts" is the old name
+			case "flags", "alerts" -> {
 				if (!(sender instanceof Player p)) return player(sender);
-				boolean on = Flags.toggleAlerts(p.getUniqueId());
-				send(sender, header(on ? "Alerts on." : "Alerts off until you turn them on or the server restarts."));
+				String want = args.length < 2 ? "" : args[1].toLowerCase(Locale.ROOT);
+				if (!want.isEmpty() && !want.equals("on") && !want.equals("off")) {
+					send(sender, header("Use /anticheat flags on or /anticheat flags off."));
+					return true;
+				}
+				boolean on = want.isEmpty() ? !Flags.showsFlags(p.getUniqueId()) : want.equals("on");
+				Flags.showFlags(p.getUniqueId(), on);
+				send(sender, header(on ? "Flags on, you see them in chat again." : "Flags off, only for you. /anticheat flags on brings them back."));
 			}
 			case "flagged" -> {
 				if (!(sender instanceof Player p)) return player(sender);
@@ -62,7 +69,7 @@ public final class AntiCheatCommand {
 			}
 			default -> send(sender, header("WardenWorks Anti-Cheat " + AntiCheat.version()
 					+ (AntiCheat.config.silent ? " (silent mode)" : "")
-					+ "\n/anticheat alerts, flagged, info <player>, debug <player>, checks, reload"));
+					+ "\n/anticheat flags on, flags off, flagged, info <player>, debug <player>, checks, reload"));
 		}
 		return true;
 	}
@@ -71,6 +78,8 @@ public final class AntiCheatCommand {
 		List<String> out = new ArrayList<>();
 		if (args.length == 1) {
 			for (String s : SUBS) if (s.startsWith(args[0].toLowerCase(Locale.ROOT))) out.add(s);
+		} else if (args.length == 2 && (args[0].equalsIgnoreCase("flags") || args[0].equalsIgnoreCase("alerts"))) {
+			for (String s : List.of("on", "off")) if (s.startsWith(args[1].toLowerCase(Locale.ROOT))) out.add(s);
 		} else if (args.length == 2 && (args[0].equalsIgnoreCase("info") || args[0].equalsIgnoreCase("debug"))) {
 			for (Player p : Bukkit.getOnlinePlayers()) if (p.getName().toLowerCase(Locale.ROOT).startsWith(args[1].toLowerCase(Locale.ROOT))) out.add(p.getName());
 		}

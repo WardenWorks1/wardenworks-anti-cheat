@@ -1,5 +1,6 @@
 package dev.wardenworks.anticheat.sim;
 
+import dev.wardenworks.anticheat.world.ClientBorder;
 import dev.wardenworks.anticheat.core.AcPlayer;
 import dev.wardenworks.anticheat.core.AntiCheat;
 import dev.wardenworks.anticheat.core.Check;
@@ -94,7 +95,7 @@ public final class Movement {
 	private final int[] nextB = new int[MAX_ALTS + 1], nextJd = new int[MAX_ALTS + 1];
 	private final boolean[] nextAtk = new boolean[MAX_ALTS + 1], nextUse = new boolean[MAX_ALTS + 1];
 	private final SimPlayer.Fly[] nextFly = new SimPlayer.Fly[MAX_ALTS + 1];
-	private final SimPlayer.State phaseTmp = new SimPlayer.State();
+	private final SimPlayer.State phaseTmp = new SimPlayer.State(), borderTmp = new SimPlayer.State();
 	private long phaseFlipTick = -1000;
 	/** How the state we went on with this tick was run. */
 	private int pFrom, pB, pJd;
@@ -859,6 +860,7 @@ public final class Movement {
 		s.moveLevel(dev.wardenworks.anticheat.platform.V.level(pl));
 		s.copyEquipment(pl);
 		s.fitEpoch++;
+		s.border = ac.border.walls();
 
 		// what the client may have received by now
 		int confirmed = ac.lag.confirmed();
@@ -1042,6 +1044,32 @@ public final class Movement {
 			}
 			if (!taken) s.load(phaseTmp);
 		}
+		// Right at a world border: the client may have another one than we think, or none. Same keys and packets, so the
+		// rest of the move still has to be a real one.
+		Vec3 borderBack = null;
+		if (!shadow && claimed != null && bestOff > MATCH && ac.border.near(s.getBoundingBox().minmax(s.getBoundingBox().move(claimed.subtract(s.position()))).inflate(0.1))) {
+			double[] mine = s.border;
+			Vec3 stopped = s.position();
+			s.save(phaseTmp);
+			SimPlayer.State found = null;
+			for (double[] w : ac.border.maybe()) {
+				s.load(bestFrom);
+				s.border = w;
+				run(s, pFrom, primaryK, pB, pAtk, pUse, pFly, sprint, pJd);
+				double off = offset(s, claimed);
+				if (off < bestOff - 1.0E-7) {
+					bestOff = off;
+					found = borderTmp;
+					s.save(found);
+				}
+				if (off <= MATCH) break;
+			}
+			s.border = mine;
+			s.load(found != null ? found : phaseTmp);
+			// Through the wall of the border we think it has: back to the wall, that's what vanilla does. No flag, a plugin
+			// may have shown it another one without us seeing.
+			if (found != null && ClientBorder.crosses(mine != null ? mine : ClientBorder.of(s.level()), s.getBoundingBox().deflate(1.0E-4))) borderBack = stopped;
+		}
 		if (ghostOn && !shadow) {
 			// the legit copy goes on its own way, with the same keys and packets
 			s.save(ghostTmp);
@@ -1119,6 +1147,14 @@ public final class Movement {
 			lastNote = "waiting for teleport";
 			return false;
 		}
+		if (borderBack != null) {
+			ac.note("movement: through a world border");
+			jumpUnsure = true;
+			setback(borderBack, Vec3.ZERO, "world border");
+			s.setPos(borderBack);
+			s.setDeltaMovement(Vec3.ZERO);
+			return true;
+		}
 		// Chunks near it still on their way, but its own move only touched ones it surely has (see followReason). If
 		// the legit move would have reached one, a miss may be the client seeing air there: go along with it.
 		if (chunksNear && bestOff > MATCH && claimed != null && !ac.world.hasChunks(moveArea(pl, before, pred).minmax(moveArea(pl, before, claimed)))) {
@@ -1134,6 +1170,7 @@ public final class Movement {
 			int fp = fluidAt(s, s.position());
 			if (fluidAt(s, before) != fp || fluidAt(s, claimed) != fp) fluidEdgeTick = ac.clientTicks;
 		}
+		knocked = pushForced && primaryK >= 1;
 		double excess = exact ? 0 : excess(claimed, pred, before, bestOff, allow, 0);
 		if (excess > 0 && latePushLeft > 0 && ac.clientTicks - latePushTick <= 3) {
 			double with = excess(claimed, pred, before, bestOff, allow, latePushLeft);
@@ -1251,6 +1288,37 @@ public final class Movement {
 	 * jumping out and falling in flagged small Glide. Floating on top the whole time (Jesus) gets none.
 	 */
 	private static final double FLUID_EDGE_SLACK = 0.09;
+	/** The most a current speeds anyone up each tick (water 0.014, lava less), and a bit. */
+	private static final double CURRENT_PUSH = 0.016;
+	/** How much faster than we think it may sink in water or lava each tick. */
+	private static final double SINK_SLACK = 0.045;
+	/** This tick has knockback in it that the client surely got. */
+	private boolean knocked;
+
+	/** Which way the water or lava it's in flows (length 1, sideways only), or null when it stands still. */
+	private static @Nullable Vec3 currentAt(SimPlayer s, Vec3 at) {
+		var level = s.level();
+		AABB box = s.getBoundingBox().move(at.subtract(s.position())).deflate(0.001);
+		BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
+		double fx = 0, fz = 0;
+		for (int x = Mth.floor(box.minX); x < Mth.ceil(box.maxX); x++)
+			for (int y = Mth.floor(box.minY); y < Mth.ceil(box.maxY); y++)
+				for (int z = Mth.floor(box.minZ); z < Mth.ceil(box.maxZ); z++) {
+					var f = level.getFluidState(m.set(x, y, z));
+					if (f.isEmpty() || y + f.getHeight(level, m) < box.minY) continue;
+					Vec3 v = f.getFlow(level, m);
+					fx += v.x;
+					fz += v.z;
+				}
+		double len = Math.sqrt(fx * fx + fz * fz);
+		return len < 1e-3 ? null : new Vec3(fx / len, 0, fz / len);
+	}
+
+	/** Its side is right against the edge of a block: it got stopped there. */
+	private static boolean atBlockFace(double side) {
+		return Math.abs(side - Math.rint(side)) < 1e-4;
+	}
+
 	/** Client tick it last went into or out of water or lava. */
 	private long fluidEdgeTick = -100;
 
@@ -1384,6 +1452,23 @@ public final class Movement {
 				d = new Vec3(d.x * (h - cut) / h, d.y, d.z * (h - cut) / h);
 				off = d.length();
 			}
+		}
+		// Less far than we think in water or lava: it ran into something we don't know about, or a block it still has
+		// pushed it out. Being slower gets a cheat nothing there, the only thing that counts is not going along with a
+		// current, and that's never more than what a current adds in one tick. Knockback still has to be taken in full.
+		if (claimed != null && !knocked && sim != null && !sim.isFallFlying() && (sim.swam || sim.isInWater() || sim.isInLava())
+				&& horizontal(at.subtract(before)) <= horizontal(pred.subtract(before)) + 1e-3) {
+			Vec3 flow = currentAt(sim, before);
+			double x = 0, z = 0;
+			if (flow != null) {
+				double held = Math.clamp(-(d.x * flow.x + d.z * flow.z), 0, CURRENT_PUSH);
+				double half = sim.getBbWidth() / 2;
+				x = atBlockFace(at.x - Math.signum(d.x) * half) ? 0 : -flow.x * held;
+				z = atBlockFace(at.z - Math.signum(d.z) * half) ? 0 : -flow.z * held;
+			}
+			// sinking a hair faster (the sneak key in water is 0.04) isn't worth anything either
+			d = new Vec3(x, d.y < 0 ? Math.min(0, d.y + SINK_SLACK) : d.y, z);
+			off = d.length();
 		}
 		// Walking a hair less far than we think, on the ground with nothing pushing: a little room each tick. Going
 		// slower gets a cheat nothing, and stopping at an edge (safe walk) gets no room. Misses of 0.04 flagged Movement.
@@ -1676,10 +1761,11 @@ public final class Movement {
 	/** Went less far sideways than it had to, and it wasn't safe walk. */
 	private String shortType(@Nullable SimPlayer s) {
 		if (s != null && s.isFallFlying()) return "Elytra Fly";
-		if (s != null && (s.isInWater() || s.isInLava())) return "Anti Water Push";
+		boolean liquid = s != null && (s.isInWater() || s.isInLava());
+		if (liquid && currentAt(s, s.position()) != null) return "Anti Water Push";
 		if (allowSide > 0) return "No Push";
 		if (s != null && s.hasEffect(MobEffects.LEVITATION)) return "Anti Levitation";
-		return recentType(s != null && !s.onGround() ? "Air Stop" : "Movement");
+		return recentType(s != null && !s.onGround() && !liquid ? "Air Stop" : "Movement");
 	}
 
 	private String speedType(Vec3 target, boolean fromGround) {

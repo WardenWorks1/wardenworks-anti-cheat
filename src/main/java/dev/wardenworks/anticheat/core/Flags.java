@@ -20,8 +20,9 @@ import net.minecraft.server.level.ServerPlayer;
 public final class Flags {
 	public static final String ALERTS_PERMISSION = "wardenworks.anticheat.alerts";
 
-	/** Staff who turned their alerts off with /anticheat alerts (until restart). */
+	/** Staff who turned their flags off with /anticheat flags off (kept in flags-off.txt). */
 	static final Set<UUID> ALERTS_OFF = new HashSet<>();
+	private static boolean offLoaded;
 
 	private static final class Alert {
 		final String player;
@@ -145,15 +146,47 @@ public final class Flags {
 						.withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal("vl " + fmt(a.vl) + "\nClick for /anticheat info " + a.player))));
 				//#endif
 		for (ServerPlayer p : s.getPlayerList().getPlayers()) {
-			if (ALERTS_OFF.contains(p.getUUID()) || !dev.wardenworks.anticheat.platform.Perms.has(p, ALERTS_PERMISSION)) continue;
+			if (!showsFlags(p.getUUID()) || !dev.wardenworks.anticheat.platform.Perms.has(p, ALERTS_PERMISSION)) continue;
 			p.sendSystemMessage(msg);
 		}
 	}
 
-	public static boolean toggleAlerts(UUID who) {
-		if (ALERTS_OFF.remove(who)) return true;
-		ALERTS_OFF.add(who);
-		return false;
+	/** Does this player see flags in chat? Only about their own switch, not the permission. */
+	public static boolean showsFlags(UUID who) {
+		loadOff();
+		return !ALERTS_OFF.contains(who);
+	}
+
+	public static void showFlags(UUID who, boolean on) {
+		loadOff();
+		if (on ? !ALERTS_OFF.remove(who) : !ALERTS_OFF.add(who)) return;
+		try {
+			java.nio.file.Files.createDirectories(AntiCheat.dataFolder);
+			java.nio.file.Files.write(offFile(), ALERTS_OFF.stream().map(UUID::toString).sorted().toList());
+		} catch (java.io.IOException e) {
+			AntiCheat.LOG.warn("Couldn't save who turned their flags off: {}", e.toString());
+		}
+	}
+
+	private static java.nio.file.Path offFile() {
+		return AntiCheat.dataFolder.resolve("flags-off.txt");
+	}
+
+	private static void loadOff() {
+		if (offLoaded) return;
+		offLoaded = true;
+		try {
+			if (!java.nio.file.Files.exists(offFile())) return;
+			for (String line : java.nio.file.Files.readAllLines(offFile())) {
+				try {
+					if (!line.isBlank()) ALERTS_OFF.add(UUID.fromString(line.trim()));
+				} catch (IllegalArgumentException e) {
+					AntiCheat.LOG.warn("flags-off.txt has a line that isn't a player id: {}", line);
+				}
+			}
+		} catch (java.io.IOException e) {
+			AntiCheat.LOG.warn("Couldn't read who turned their flags off: {}", e.toString());
+		}
 	}
 
 	public static String fmt(double d) {
