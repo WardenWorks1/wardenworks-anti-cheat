@@ -1193,7 +1193,7 @@ public final class Movement {
 	 * How far up or down the client may be off each tick right as it goes into or out of water or lava. Swimming up,
 	 * jumping out and falling in flagged small Glide. Floating on top the whole time (Jesus) gets none.
 	 */
-	private static final double FLUID_EDGE_SLACK = 0.06;
+	private static final double FLUID_EDGE_SLACK = 0.09;
 	/** Client tick it last went into or out of water or lava. */
 	private long fluidEdgeTick = -100;
 
