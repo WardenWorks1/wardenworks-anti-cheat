@@ -134,8 +134,12 @@ public final class Outgoing {
 				else ac.entities.data(d);
 			}
 			case ClientboundUpdateAttributesPacket u -> {
-				if (u.getEntityId() == self) ac.movement.attributesSent(u);
-				else ac.entities.attributes(u);
+				if (u.getEntityId() == self) {
+					ac.movement.attributesSent(u);
+					ac.blocks.attributesSent(u);
+				} else {
+					ac.entities.attributes(u);
+				}
 			}
 			case ClientboundUpdateMobEffectPacket e -> {
 				if (e.getEntityId() == self) {

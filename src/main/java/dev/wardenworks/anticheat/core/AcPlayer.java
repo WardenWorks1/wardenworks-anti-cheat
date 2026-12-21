@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.network.chat.Component;
@@ -282,10 +283,10 @@ public final class AcPlayer {
 					" " + a.getAction().name().toLowerCase(Locale.ROOT) + " " + a.getPos().toShortString() + " #" + a.getSequence();
 			case net.minecraft.network.protocol.game.ServerboundUseItemOnPacket u -> {
 				var h = u.getHitResult();
-				yield (u.getHand() == net.minecraft.world.InteractionHand.OFF_HAND ? " offhand " : " ") + h.getBlockPos().toShortString() + " " + h.getDirection().getName()
+				yield (u.getHand() == InteractionHand.OFF_HAND ? " offhand " : " ") + h.getBlockPos().toShortString() + " " + h.getDirection().getName()
 						+ String.format(Locale.ROOT, " at %.3f %.3f %.3f #%d", h.getLocation().x, h.getLocation().y, h.getLocation().z, u.getSequence());
 			}
-			case net.minecraft.network.protocol.game.ServerboundUseItemPacket u -> (u.getHand() == net.minecraft.world.InteractionHand.OFF_HAND ? " offhand" : "") + " #" + u.getSequence();
+			case net.minecraft.network.protocol.game.ServerboundUseItemPacket u -> (u.getHand() == InteractionHand.OFF_HAND ? " offhand" : "") + " #" + u.getSequence();
 			case net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket s -> " " + s.getSlot() + " " + (s.getSlot() >= 0 && s.getSlot() < 9 ? conn.player.getInventory().getItem(s.getSlot()).getItem() : "");
 			case net.minecraft.network.protocol.game.ServerboundPlayerInputPacket i -> " " + Movement.keys(i.input()).trim();
 			case ServerboundMovePlayerPacket m when m.hasPosition() ->

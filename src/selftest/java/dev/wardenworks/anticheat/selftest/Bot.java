@@ -123,6 +123,10 @@ final class Bot {
 		/** One extra client tick every this many server ticks (timer). 0 = off. */
 		int timerEvery;
 		float breakSpeed = 1;
+		/** Gives itself this much Haste on its own screen only (a speed mine addon for Meteor does VII). */
+		int selfHaste;
+		/** Doesn't wait 5 ticks after each block. */
+		boolean noDigWait;
 		/** Sends this pitch instead of the real one (past straight up or down). */
 		@Nullable Float sendPitch;
 		/** Keeps sprinting when hungry or blind. */
@@ -1090,12 +1094,47 @@ final class Bot {
 	void startDig(BlockPos pos, Direction face) {
 		send(new ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, face, ++seq));
 		BlockState st = level().getBlockState(pos);
-		if (st.getDestroyProgress(player, level(), pos) * cheats.breakSpeed < 1.0F) {
+		if (digSpeed(st, pos) < 1.0F) {
 			digPos = pos;
 			digFace = face;
 			digProgress = 0;
 		}
 		swing();
+	}
+
+	/** The next block with the button still held (continueDestroyBlock starts it): no progress yet that tick. */
+	void holdDig(BlockPos pos, Direction face) {
+		startDig(pos, face);
+		heldStart = true;
+	}
+
+	private boolean heldStart;
+
+	/** Dig progress a tick, with the effects and tool efficiency this client knows of (the server may be ahead). */
+	private float digSpeed(BlockState st, BlockPos pos) {
+		float tool = player.getMainHandItem().getDestroySpeed(st);
+		return (float) (st.getDestroyProgress(player, level(), pos) * digFactor(body.p, tool, cheats.selfHaste) / digFactor(player, tool, 0)) * cheats.breakSpeed;
+	}
+
+	private static double digFactor(net.minecraft.world.entity.player.Player p, float tool, int haste) {
+		double f = tool > 1 ? tool + p.getAttributeValue(net.minecraft.world.entity.ai.attributes.Attributes.MINING_EFFICIENCY) : tool;
+		if (net.minecraft.world.effect.MobEffectUtil.hasDigSpeed(p)) haste = Math.max(haste, net.minecraft.world.effect.MobEffectUtil.getDigSpeedAmplification(p) + 1);
+		f *= 1 + 0.2 * haste;
+		var tired = p.getEffect(dev.wardenworks.anticheat.platform.Fx.MINING_FATIGUE);
+		if (tired != null) f *= tired.getAmplifier() == 0 ? 0.3 : tired.getAmplifier() == 1 ? 0.09 : 0.0027;
+		return f;
+	}
+
+	/** Progressing on a block right now, or started one in the wait after the last. */
+	boolean midDig() {
+		return digPos != null;
+	}
+
+	private int brokeTick = -1000;
+
+	/** Our client took this block away already, the server just doesn't know yet. */
+	boolean brokeLately(BlockPos p) {
+		return p.equals(memPos) && digPos == null && ticks - brokeTick <= 2 + pingMs / 50;
 	}
 
 	boolean digging() {
@@ -1125,25 +1164,29 @@ final class Bot {
 
 	/** MultiPlayerGameMode.continueDestroyBlock, run each tick while the button is held. */
 	private void continueDigging() {
+		boolean justStarted = heldStart;
+		heldStart = false;
 		if (digDelay > 0) {
 			digDelay--;
+			if (digPos != null) swing();
 			return;
 		}
-		if (digPos == null) return;
+		if (digPos == null || justStarted) return;
 		BlockState st = level().getBlockState(digPos);
 		if (st.isAir()) {
 			digPos = null;
 			return;
 		}
-		digProgress += st.getDestroyProgress(player, level(), digPos) * cheats.breakSpeed;
-		swing();
+		digProgress += digSpeed(st, digPos);
 		if (digProgress >= 1.0F) {
 			send(new ServerboundPlayerActionPacket(ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, digPos, digFace, ++seq));
 			memPos = digPos;
 			memFace = digFace;
 			digPos = null;
-			digDelay = 5;
+			digDelay = cheats.noDigWait ? 0 : 5;
+			brokeTick = ticks;
 		}
+		swing();
 	}
 
 	void flagged(String text, long clientTick) {
