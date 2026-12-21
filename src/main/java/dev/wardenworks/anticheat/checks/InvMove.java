@@ -63,7 +63,9 @@ public final class InvMove {
 			open = true;
 			// A client stops ticking its player in a chunk it doesn't have, so a turn from before the screen opened can
 			// still be on its way: only once its chunk got there a tick ago is its last rotation surely sent.
-			openSafe = ac.screensSettled() && chunkOk && hasChunk() && ac.clientLoaded && !ac.awaitingTeleport();
+			// A menu the server opens shows up between ticks, and a turn from just before goes out with the next tick:
+			// only once a tick ran with the menu up is its last rotation surely sent.
+			openSafe = ac.screensSettled() && settled() >= 1 && chunkOk && hasChunk() && ac.clientLoaded && !ac.awaitingTeleport();
 			openSeq = ac.screenSeq();
 			openType = type;
 		} else if (openType.equals("Inventory Click")) {
@@ -77,7 +79,7 @@ public final class InvMove {
 		}
 		if (!g.clickOpen) {
 			g.clickOpen = true;
-			g.clickSafe = ac.screensSettled();
+			g.clickSafe = ac.screensSettled() && settled() >= 1;
 			g.clickSeq = ac.screenSeq();
 			g.clickType = type;
 			remember(p.containerId());
@@ -93,7 +95,7 @@ public final class InvMove {
 		// that sends the "keys let go" packet. Only flagged once the client had every screen change and ticked after
 		// it; before that a click with keys held is just undone (a real player clicks again a tick later).
 		if (!walking()) return false;
-		if (settledTicks < 1) {
+		if (settled() < 1) {
 			pl.containerMenu.sendAllDataToRemote();
 			return true;
 		}
@@ -225,18 +227,31 @@ public final class InvMove {
 		else ac.player().containerMenu.sendAllDataToRemote();
 	}
 
-	/** Client ticks since the client had every screen change we sent. */
+	/** Client ticks that ended since the client had every screen change we sent, counted from the change at settledSeq. */
 	private int settledTicks;
+	private int settledSeq = -1;
+
+	/**
+	 * Whole client ticks since the client surely had every screen change we sent. A change sent since the last tick
+	 * end starts it over, even if the client answered before any tick end came (low ping).
+	 */
+	private int settled() {
+		return settledSeq == ac.screenSeq() ? settledTicks : 0;
+	}
 
 	public void tickEnd() {
 		chunkOk = hasChunk();
+		if (settledSeq != ac.screenSeq()) {
+			settledSeq = ac.screenSeq();
+			settledTicks = 0;
+		}
 		settledTicks = ac.screensSettled() ? settledTicks + 1 : 0;
 		if (ac.group.clicked && walking()) streak++;
 		else streak = 0;
 		// The screen lets go of every key when it opens; the "let go" packet can take one more tick.
 		if (ac.menuOpen()) {
 			menuTicks++;
-			if (menuTicks >= 3 && settledTicks >= 3 && walking() && ac.flag(Check.INVMOVE, "Inventory Move", 1, "walked with a menu open")) ac.player().closeContainer();
+			if (menuTicks >= 3 && settled() >= 3 && walking() && ac.flag(Check.INVMOVE, "Inventory Move", 1, "walked with a menu open")) ac.player().closeContainer();
 		} else {
 			menuTicks = 0;
 		}
