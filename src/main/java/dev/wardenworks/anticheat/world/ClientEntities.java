@@ -73,6 +73,8 @@ public final class ClientEntities {
 		/** A fishing hook: who threw it, and what it's stuck in (-1 for nothing). */
 		int owner = -1, hooked = -1;
 		boolean ravager;
+		/** Something to stand on or bump into (boats, shulkers, happy ghasts). */
+		boolean solid;
 		/** Where its middle may be, over all positions kept (kept up to date while boundsOk). */
 		double minX, minZ, maxX, maxZ;
 		boolean boundsOk;
@@ -101,6 +103,8 @@ public final class ClientEntities {
 	private final java.util.ArrayDeque<Tracked> marks = new java.util.ArrayDeque<>();
 	private final it.unimi.dsi.fastutil.ints.IntArrayFIFOQueue markStamps = new it.unimi.dsi.fastutil.ints.IntArrayFIFOQueue();
 	private int unconfirmedLimit = 4096, marksLimit = 4096;
+	/** The ones a player can stand on. Ones that are gone drop out in {@link #solidLeft}. */
+	private final ArrayList<Tracked> solids = new ArrayList<>(4);
 
 	public ClientEntities(AcPlayer ac) {
 		this.ac = ac;
@@ -114,6 +118,7 @@ public final class ClientEntities {
 		marks.clear();
 		markStamps.clear();
 		riders.clear();
+		solids.clear();
 	}
 
 	public @Nullable Tracked get(int id) {
@@ -246,6 +251,11 @@ public final class ClientEntities {
 			if (e != null) {
 				t.width = e.getBbWidth();
 				t.height = e.getBbHeight();
+				t.solid = dev.wardenworks.anticheat.platform.V.collides(e, ac.player());
+				//#if MC >= 1.21.6
+				t.solid |= e.getType() == net.minecraft.world.entity.EntityType.HAPPY_GHAST;
+				//#endif
+				if (t.solid) solids.add(t);
 			}
 			if (e instanceof net.minecraft.world.entity.LivingEntity && !(e instanceof net.minecraft.world.entity.decoration.ArmorStand)) {
 				t.pushWidth = e.getBbWidth();
@@ -271,6 +281,29 @@ public final class ClientEntities {
 			if (c[2] + w < near.minX || c[0] - w > near.maxX || c[3] + w < near.minZ || c[1] - w > near.maxZ) continue;
 			out.accept(new double[] {c[0], c[1], c[2], c[3], w * 2, t.pushes});
 		}
+	}
+
+	/**
+	 * Might the client still have something solid in this box that the server took away or moved off already? Breaking
+	 * the boat you stand on takes it away here right with the hit, but the client stands on it until it hears about it.
+	 */
+	public boolean solidLeft(AABB near) {
+		if (solids.isEmpty()) return false;
+		var level = ac.player().level();
+		boolean left = false;
+		for (int i = solids.size() - 1; i >= 0; i--) {
+			Tracked t = solids.get(i);
+			if (map.get(t.id) != t) {
+				solids.remove(i);
+				continue;
+			}
+			if (left) continue;
+			var e = level.getEntity(t.id);
+			if (e != null && !e.isRemoved() && e.getBoundingBox().intersects(near)) continue;
+			AABB b = possibleBox(t.id, 0, 0);
+			left = b != null && b.intersects(near);
+		}
+		return left;
 	}
 
 	public void remove(IntList ids) {

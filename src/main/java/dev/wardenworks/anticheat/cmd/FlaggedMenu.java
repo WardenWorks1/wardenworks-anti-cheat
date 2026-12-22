@@ -34,10 +34,10 @@ import net.minecraft.world.item.component.ResolvableProfile;
 //#if MC >= 1.21.5
 import net.minecraft.world.item.component.TooltipDisplay;
 //#endif
-import org.jetbrains.annotations.Nullable;
 
 /**
- * /anticheat flagged: a chest with a head for everyone who got flagged, newest first. The bottom row has the
+ * /anticheat flagged: a chest with a head for everyone online who got flagged since the server started, newest first.
+ * Someone who leaves drops out of it and is back with all their flags once they join again. The bottom row has the
  * filters. Nothing in it can be taken; vanilla puts the client's view back after every click.
  */
 public final class FlaggedMenu extends ChestMenu {
@@ -91,7 +91,7 @@ public final class FlaggedMenu extends ChestMenu {
 		}
 	}
 
-	private record Row(FlagHistory.Entry e, FlagHistory.Event last, Map<String, Integer> counts, int total, @Nullable ServerPlayer online) {
+	private record Row(FlagHistory.Entry e, FlagHistory.Event last, Map<String, Integer> counts, int total, ServerPlayer online) {
 	}
 
 	private final ServerPlayer viewer;
@@ -99,7 +99,6 @@ public final class FlaggedMenu extends ChestMenu {
 	private Time time = Time.HOUR;
 	private Kind kind = Kind.ALL;
 	private Sort sort = Sort.NEWEST;
-	private boolean onlineOnly;
 	private int page, pages = 1;
 	/** Who is in each head slot right now. */
 	private final UUID[] shown = new UUID[HEADS];
@@ -164,8 +163,7 @@ public final class FlaggedMenu extends ChestMenu {
 			case 53 -> page = Math.min(pages - 1, page + 1);
 			case 47 -> time = cycle(Time.values(), time, back);
 			case 48 -> kind = cycle(Kind.values(), kind, back);
-			case 50 -> onlineOnly = !onlineOnly;
-			case 51 -> sort = cycle(Sort.values(), sort, back);
+			case 50 -> sort = cycle(Sort.values(), sort, back);
 			default -> {
 				if (slot < HEADS && shown[slot] != null) clickHead(shown[slot], button, type);
 				return;
@@ -233,13 +231,11 @@ public final class FlaggedMenu extends ChestMenu {
 		Predicate<String> filter = kind::has;
 		MinecraftServer s = viewer.level().getServer();
 		List<Row> rows = new ArrayList<>();
-		int onlineCount = 0;
 		for (FlagHistory.Entry e : FlagHistory.entries()) {
+			ServerPlayer online = s.getPlayerList().getPlayer(e.id());
+			if (online == null) continue;
 			Map<String, Integer> counts = e.counts(since, filter);
 			if (counts.isEmpty()) continue;
-			ServerPlayer online = s.getPlayerList().getPlayer(e.id());
-			if (onlineOnly && online == null) continue;
-			if (online != null) onlineCount++;
 			int total = counts.values().stream().mapToInt(Integer::intValue).sum();
 			rows.add(new Row(e, e.last(filter), counts, total, online));
 		}
@@ -263,8 +259,8 @@ public final class FlaggedMenu extends ChestMenu {
 			}
 		}
 		if (rows.isEmpty()) {
-			box.setItem(22, item(Items.LIME_DYE, Component.literal("Nobody got flagged").withStyle(plain(ChatFormatting.GREEN)),
-					List.of(gray("for " + kind.label + " in the " + time.label + (onlineOnly ? ", online" : "") + "."))));
+			box.setItem(22, item(Items.LIME_DYE, Component.literal("Nobody online got flagged").withStyle(plain(ChatFormatting.GREEN)),
+					List.of(gray("for " + kind.label + " in the " + time.label + "."))));
 		}
 
 		for (int i = HEADS; i < ROWS * 9; i++) box.setItem(i, filler());
@@ -273,22 +269,19 @@ public final class FlaggedMenu extends ChestMenu {
 		box.setItem(47, choice(Items.CLOCK, "Time", Time.values(), time, t -> t.label));
 		box.setItem(48, choice(Items.COMPASS, "Checks", Kind.values(), kind, k -> k.label));
 		box.setItem(49, item(Items.BOOK, title(rows.size() == 1 ? "1 player" : rows.size() + " players"),
-				List.of(gray(onlineCount + " online, " + time.label), gray(kind == Kind.ALL ? "all checks" : kind.label + " checks only"))));
-		box.setItem(50, item(onlineOnly ? Items.LIME_DYE : Items.GRAY_DYE, title("Online only: " + (onlineOnly ? "on" : "off")),
-				List.of(gray("Click to turn " + (onlineOnly ? "off" : "on")))));
-		box.setItem(51, choice(Items.HOPPER, "Sort", Sort.values(), sort, o -> o.label));
+				List.of(gray("online, " + time.label), gray(kind == Kind.ALL ? "all checks" : kind.label + " checks only"))));
+		box.setItem(50, choice(Items.HOPPER, "Sort", Sort.values(), sort, o -> o.label));
 	}
 
 	private ItemStack head(Row r, long now) {
 		ItemStack head = new ItemStack(Items.PLAYER_HEAD);
 		//#if MC >= 1.21.9
-		head.set(DataComponents.PROFILE, r.online != null ? ResolvableProfile.createResolved(r.online.getGameProfile()) : ResolvableProfile.createUnresolved(r.e.id()));
+		head.set(DataComponents.PROFILE, ResolvableProfile.createResolved(r.online.getGameProfile()));
 		//#else
-		head.set(DataComponents.PROFILE, r.online != null ? new ResolvableProfile(r.online.getGameProfile())
-				: new ResolvableProfile(java.util.Optional.empty(), java.util.Optional.of(r.e.id()), new com.mojang.authlib.properties.PropertyMap()));
+		head.set(DataComponents.PROFILE, new ResolvableProfile(r.online.getGameProfile()));
 		//#endif
 		long ago = now - r.last.t;
-		ChatFormatting nameColor = r.online == null ? ChatFormatting.GRAY : ago < 60_000 ? ChatFormatting.RED : ago < 600_000 ? ChatFormatting.GOLD : ChatFormatting.WHITE;
+		ChatFormatting nameColor = ago < 60_000 ? ChatFormatting.RED : ago < 600_000 ? ChatFormatting.GOLD : ChatFormatting.WHITE;
 		head.set(DataComponents.CUSTOM_NAME, Component.literal(r.e.name).withStyle(plain(nameColor)));
 
 		List<Component> lore = new ArrayList<>();
@@ -307,18 +300,12 @@ public final class FlaggedMenu extends ChestMenu {
 			top.append(top.isEmpty() ? "" : ", ").append(c.getKey()).append(' ').append(c.getValue());
 		}
 		lore.add(Component.literal(top.toString()).withStyle(plain(ChatFormatting.DARK_AQUA)));
-		if (r.online != null) {
-			AcPlayer ac = AntiCheat.of(r.online);
-			lore.add(Component.literal("Online" + (ac != null ? ", " + ac.lag.pingMs() + " ms" : "")).withStyle(plain(ChatFormatting.GREEN)));
-		} else {
-			lore.add(Component.literal("Offline").withStyle(plain(ChatFormatting.DARK_GRAY)));
-		}
+		AcPlayer ac = AntiCheat.of(r.online);
+		if (ac != null) lore.add(gray("Ping: " + ac.lag.pingMs() + " ms"));
 		lore.add(Component.empty());
 		lore.add(Component.literal("Click: recent flags").withStyle(plain(ChatFormatting.DARK_GRAY)));
-		if (r.online != null) {
-			lore.add(Component.literal("Right-click: live info").withStyle(plain(ChatFormatting.DARK_GRAY)));
-			lore.add(Component.literal("Shift-click: teleport").withStyle(plain(ChatFormatting.DARK_GRAY)));
-		}
+		lore.add(Component.literal("Right-click: live info").withStyle(plain(ChatFormatting.DARK_GRAY)));
+		lore.add(Component.literal("Shift-click: teleport").withStyle(plain(ChatFormatting.DARK_GRAY)));
 		head.set(DataComponents.LORE, new ItemLore(lore));
 		return head;
 	}

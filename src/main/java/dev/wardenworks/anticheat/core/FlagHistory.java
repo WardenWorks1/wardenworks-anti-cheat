@@ -1,14 +1,5 @@
 package dev.wardenworks.anticheat.core;
 
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
-import com.google.gson.reflect.TypeToken;
-import java.io.Reader;
-import java.io.Writer;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -19,18 +10,17 @@ import java.util.function.Predicate;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Who got flagged, for what and when. Feeds /anticheat flagged. Kept for a week in
- * logs/wardenworks-anti-cheat/flagged.json so a restart doesn't wipe it. Server thread only.
+ * Who got flagged since the server started, for what and when. Feeds /anticheat flagged. Only in memory: a restart
+ * empties it (every flag is in the daily log anyway). Server thread only.
  */
 public final class FlagHistory {
 	static final long KEEP_MS = 7L * 24 * 60 * 60 * 1000;
 	static final int PER_PLAYER = 200;
-	private static final Gson GSON = new GsonBuilder().create();
 
 	public static final class Event {
 		public long t;
 		public String c;
-		/** The kind of cheat (Hover, No Slow...). Older files don't have it. */
+		/** The kind of cheat (Hover, No Slow...), or null if it's just the check. */
 		public @Nullable String k;
 		public String d;
 
@@ -41,7 +31,7 @@ public final class FlagHistory {
 			this.d = d;
 		}
 
-		/** What to show: the kind, or the check for older entries. */
+		/** What to show: the kind, or the check. */
 		public String kind() {
 			return k != null && !k.isEmpty() ? k : c;
 		}
@@ -77,9 +67,6 @@ public final class FlagHistory {
 	}
 
 	private static final Map<UUID, Entry> ENTRIES = new LinkedHashMap<>();
-	private static @Nullable Path file;
-	private static boolean dirty;
-	private static long savedTick;
 
 	private FlagHistory() {
 	}
@@ -101,46 +88,15 @@ public final class FlagHistory {
 		e.name = name;
 		e.events.add(new Event(System.currentTimeMillis(), c.id, type.equals(c.id) ? null : type, detail.length() > 120 ? detail.substring(0, 117) + "..." : detail));
 		if (e.events.size() > PER_PLAYER) e.events.subList(0, e.events.size() - PER_PLAYER).clear();
-		dirty = true;
 	}
 
-	static void start(Path serverDir) {
+	/** A fresh start: nobody is in it until they get flagged. */
+	static void start() {
 		ENTRIES.clear();
-		dirty = false;
-		file = serverDir.resolve("logs").resolve("wardenworks-anti-cheat").resolve("flagged.json");
-		if (!Files.exists(file)) return;
-		try (Reader r = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
-			List<Entry> list = GSON.fromJson(r, new TypeToken<List<Entry>>() {}.getType());
-			if (list == null) return;
-			for (Entry e : list) {
-				if (e == null || e.uuid == null || e.events == null) continue;
-				ENTRIES.put(e.id(), e);
-			}
-			prune();
-		} catch (Exception ex) {
-			AntiCheat.LOG.warn("Couldn't read {}, starting a new one: {}", file, ex.toString());
-		}
 	}
 
 	static void tick() {
-		if (dirty && AntiCheat.serverTicks - savedTick >= 20 * 60) save();
-	}
-
-	static void save() {
-		savedTick = AntiCheat.serverTicks;
-		if (!dirty || file == null) return;
-		dirty = false;
-		prune();
-		try {
-			Files.createDirectories(file.getParent());
-			Path tmp = file.resolveSibling("flagged.json.tmp");
-			try (Writer w = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
-				GSON.toJson(new ArrayList<>(ENTRIES.values()), w);
-			}
-			Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-		} catch (Exception ex) {
-			AntiCheat.LOG.warn("Couldn't save {}: {}", file, ex.toString());
-		}
+		if (AntiCheat.serverTicks % 72_000 == 0) prune();
 	}
 
 	private static void prune() {

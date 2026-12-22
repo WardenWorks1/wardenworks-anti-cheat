@@ -274,7 +274,8 @@ public final class Blocks {
 		ServerPlayer pl = ac.player();
 		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
 		String bad = reachAndFace(pos, hit.getDirection(), hit);
-		if (bad == null && !ac.world.unsure(pos) && level.isLoaded(pos)) {
+		// (a block that only just went, like one of the nine a big pickaxe takes, can still be there on their screen)
+		if (bad == null && !ac.world.unsure(pos) && !ac.world.settled(pos) && level.isLoaded(pos)) {
 			BlockState s = level.getBlockState(pos);
 			if (s.getShape(level, pos, CollisionContext.of(pl)).isEmpty() && !dev.wardenworks.anticheat.world.ClientWorld.antiEspFakes(pl, pos)) {
 				// the look ray goes through water and lava like air
@@ -288,7 +289,7 @@ public final class Blocks {
 		java.util.List<AABB> walls = walls(eyes, pos);
 		// The clicked spot is where the look ray hit, whatever the rotation: a wall on the line from every eye to it
 		// is known right now, so the click is stopped before it opens or places anything.
-		boolean walled = !pl.isPassenger() && behindWall(eyes, hit.getLocation(), walls);
+		boolean walled = !pl.isPassenger() && ac.combat.pistonPush() == 0 && behindWall(eyes, hit.getLocation(), walls);
 		aimed.add(new Aimed(pos, hit.getLocation(), true, eyes, pl.blockInteractionRange(), "clicked a block", walls, walled, new AABB(pos)));
 		if (walled && ac.flag(Check.WALL, "Ghost Hand", 1, "clicked a block through a wall")) {
 			lock();
@@ -351,7 +352,8 @@ public final class Blocks {
 		if (ac.awaitingTeleport() || ac.movement.following()) return null;
 		ServerPlayer pl = ac.player();
 		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
-		double range = pl.blockInteractionRange() + Combat.POS_SLACK + Combat.EPS + (pl.isPassenger() ? 1 : 0);
+		double push = ac.combat.pistonPush();
+		double range = pl.blockInteractionRange() + Combat.POS_SLACK + Combat.EPS + push + (pl.isPassenger() ? 1 : 0);
 		Vec3[] eyes = ac.combat.eyes(pl);
 		AABB box = hit != null ? new AABB(pos) : digBox(level, pos);
 		double best = Double.MAX_VALUE;
@@ -362,7 +364,7 @@ public final class Blocks {
 		// The face the ray went into points toward the eye. With the outline's own bounds, so odd shapes are fine.
 		VoxelShape shape = level.getBlockState(pos).getShape(level, pos, CollisionContext.of(pl));
 		AABB b = shape.isEmpty() ? box : shape.bounds().move(pos);
-		double slack = Combat.POS_SLACK + Combat.EPS;
+		double slack = Combat.POS_SLACK + Combat.EPS + push;
 		boolean ok = false;
 		for (Vec3 e : eyes) {
 			ok |= switch (face) {
@@ -607,6 +609,8 @@ public final class Blocks {
 		Pending held = pending;
 		pending = null;
 		boolean heldOk = true;
+		// pushed by a piston it looks from a bit further on: roughly at it is enough then, and no walls or mobs
+		double push = ac.combat.pistonPush();
 		for (Aimed a : aimed) {
 			boolean bad = false;
 			// only geometry: the clicked spot (or block) has to be on the look ray, whatever block the client sees
@@ -626,15 +630,15 @@ public final class Blocks {
 					double off = to.subtract(look.scale(along)).length();
 					missed = Math.min(missed, off);
 					// a hair of slack for float and position rounding; a scaffold that doesn't aim misses by blocks
-					if (off > 0.03 + Combat.POS_SLACK) continue;
+					if (off > 0.03 + Combat.POS_SLACK + push) continue;
 					t = along;
 				} else {
-					t = Combat.entry(eye, look, a.box.inflate(Combat.POS_SLACK + Combat.EPS), a.range + 1);
+					t = Combat.entry(eye, look, a.box.inflate(Combat.POS_SLACK + Combat.EPS + push), a.range + 1);
 					if (t < 0) continue;
 					nearest = Math.min(nearest, t);
 				}
 				ok = true;
-				if (t <= 0.1) {
+				if (t <= 0.1 || push > 0) {
 					anyClear = true;
 					continue;
 				}
@@ -745,7 +749,7 @@ public final class Blocks {
 			for (int y = net.minecraft.util.Mth.floor(area.minY); y <= net.minecraft.util.Mth.floor(area.maxY); y++)
 				for (int z = net.minecraft.util.Mth.floor(area.minZ); z <= net.minecraft.util.Mth.floor(area.maxZ); z++) {
 					m.set(x, y, z);
-					if (m.equals(target) || !level.isLoaded(m) || ac.world.unsure(m)) continue;
+					if (m.equals(target) || !level.isLoaded(m) || ac.world.unsure(m) || ac.world.settled(m)) continue;
 					boolean eyeIn = false;
 					for (Vec3 e : eyes) eyeIn |= BlockPos.containing(e).equals(m);
 					if (eyeIn) continue;
@@ -776,6 +780,8 @@ public final class Blocks {
 			if (e.isPassenger() || e.getRootVehicle() == pl.getRootVehicle()) continue;
 			// frames and paintings are flat on the wall, nothing to hide behind
 			if (e instanceof net.minecraft.world.entity.decoration.BlockAttachedEntity) continue;
+			// not where we last sent it
+			if (Combat.movesItself(e)) continue;
 			AABB box = ac.entities.settledBox(e.getId(), e.getBbWidth(), e.getBbHeight());
 			if (box == null) continue;
 			// a little smaller than it is, so being off by a hair never counts

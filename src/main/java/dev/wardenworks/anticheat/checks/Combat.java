@@ -102,6 +102,24 @@ public final class Combat {
 				|| e instanceof net.minecraft.world.entity.ExperienceOrb;
 	}
 
+	/**
+	 * How far a piston may have pushed the client since it last sent where it is: half a block a tick, and only after
+	 * that tick's movement went out. Its next click or hit already looks from there.
+	 */
+	double pistonPush() {
+		ServerPlayer p = ac.player();
+		return AntiCheat.pistonNear(p.level(), p.getBoundingBox().inflate(2.0)) ? 0.55 : 0;
+	}
+
+	/**
+	 * Things the client moves on by itself: fireballs, wind charges, arrows, lit TNT, falling blocks. The server only
+	 * sends where they are every 10 or 20 ticks, so between those the client has them somewhere else than we sent.
+	 */
+	static boolean movesItself(Entity e) {
+		return e instanceof net.minecraft.world.entity.projectile.Projectile || e instanceof net.minecraft.world.entity.item.PrimedTnt
+				|| e instanceof net.minecraft.world.entity.item.FallingBlockEntity;
+	}
+
 	/** Returns true to drop the packet. */
 	public boolean interact(net.minecraft.network.protocol.Packet<?> p) {
 		boolean attack = isAttack(p);
@@ -154,6 +172,8 @@ public final class Combat {
 		if (ac.awaitingTeleport() || ac.movement.following()) return drop;
 		AABB box = ac.entities.possibleBox(target);
 		if (box == null) return drop;
+		// somewhere on the way from there to where the server has it now (hitting a ghast's fireball back flagged Reach)
+		if (movesItself(target)) box = box.minmax(target.getBoundingBox().expandTowards(target.getDeltaMovement())).inflate(0.3);
 
 		double margin = target.getPickRadius();
 		double range;
@@ -170,7 +190,8 @@ public final class Combat {
 		//#endif
 		box = box.inflate(margin);
 		Vec3[] eyes = eyes(player);
-		double slack = POS_SLACK + EPS + (player.isPassenger() ? 1.0 : 0);
+		double push = pistonPush();
+		double slack = POS_SLACK + EPS + push + (player.isPassenger() ? 1.0 : 0);
 		double best = Double.MAX_VALUE;
 		for (Vec3 eye : eyes) best = Math.min(best, distance(eye, box));
 		if (best > range + slack) {
@@ -178,7 +199,7 @@ public final class Combat {
 			drop |= cancel(Check.REACH, "Reach", best - range > 0.5 ? 2 : 1, d);
 		}
 		// Behind walls from every eye, whichever way it looks: that needs no rotation, so it's stopped right away.
-		boolean walled = !player.isPassenger() && hidden(eyes, box, range + slack);
+		boolean walled = !player.isPassenger() && push == 0 && hidden(eyes, box, range + slack);
 		boolean acted = walled && ac.flag(Check.WALL, "Hit Through Wall", 1, "hit " + name(target) + " behind a wall" + hitBlock(level));
 		drop |= acted && AntiCheat.config.cancelBadHits;
 		// checked at the end of the tick even when it's dropped, so a lock keeps going while the cheat does
@@ -335,16 +356,17 @@ public final class Combat {
 		Vec3 dir = view(pitch, yaw);
 		// a spear picks along the head, which still has last tick's yaw (see Blocks.rotation)
 		Vec3[] dirs = holdsSpear(ac.player()) && headYaw != yaw ? new Vec3[] {dir, view(pitch, headYaw)} : new Vec3[] {dir};
+		double push = pistonPush();
 		for (Hit h : list) {
 			double bestEntry = Double.MAX_VALUE;
 			boolean clear = false;
 			boolean aimed = false;
 			look: for (Vec3 d : dirs) for (Vec3 eye : h.eyes) {
-				double t = entry(eye, d, h.box.inflate(POS_SLACK + EPS), h.range + POS_SLACK + 2 * EPS);
+				double t = entry(eye, d, h.box.inflate(POS_SLACK + EPS + push), h.range + POS_SLACK + 2 * EPS + push);
 				if (t < 0) continue;
 				aimed = true;
 				bestEntry = Math.min(bestEntry, t);
-				if (!blocked(eye, d, t - EPS)) {
+				if (push > 0 || !blocked(eye, d, t - EPS)) {
 					clear = true;
 					break look;
 				}

@@ -40,6 +40,18 @@ public final class Timer {
 	private boolean pendingFrozen;
 	/** Ticks since a gap of half a second or more (packets held back, then let go: blink or a lag spike). */
 	private int sinceGap = 1000;
+	/** It did nothing at all in every tick since that gap. */
+	private boolean idleSinceGap;
+	/** Ticks in a row it did nothing. */
+	private int idleTicks;
+	/**
+	 * One more tick of room right after a lag spike: when it was stuck and when it wasn't is off by about that much on a
+	 * bad connection. Not more than once in 10 seconds, so it's no free ticks for a blink.
+	 */
+	private static final long SPIKE_ROOM = 50_000_000L;
+	private static final int SPIKE_EVERY = 200;
+	private long room;
+	private int ticks, roomTick = -SPIKE_EVERY;
 	/**
 	 * When we sent the newest ping it answered, or 0. A pong in the middle of a gap used to count as proof that only the
 	 * ticks were held. But a bad connection loses packets one by one, and then a pong can come in all alone in the middle
@@ -91,8 +103,18 @@ public final class Timer {
 		}
 		long gap = arrival - lastArrival;
 		sinceGap = gap > 500_000_000L ? 0 : sinceGap + 1;
+		idleSinceGap = idle && (sinceGap == 0 || idleSinceGap);
+		idleTicks = idle ? idleTicks + 1 : 0;
 		lastArrival = arrival;
 		clock += tickNanos;
+		ticks++;
+		if (sinceGap == 0 && ticks - roomTick >= SPIKE_EVERY) {
+			roomTick = ticks;
+			room = SPIKE_ROOM;
+		} else if (sinceGap >= 20 && room > 0) {
+			room = 0;
+			clock = Math.min(clock, arrival + DRIFT);
+		}
 		if (gap > 100_000_000L) {
 			long behind = arrival - clock, held = answered == 0 ? behind : Math.min(behind, arrival - answered);
 			bank = Math.clamp(answered == 0 ? BANK_STALL : arrival - answered + Math.min(gap, CATCH_UP * tickNanos), BANK_IDLE, BANK_STALL);
@@ -117,11 +139,17 @@ public final class Timer {
 			if (ahead > 0) clock = arrival;
 			return;
 		}
-		if (ahead > DRIFT) {
+		if (ahead > DRIFT + room) {
+			boolean burst = gap > 500_000_000L || sinceGap < 20;
+			// Standing still and doing nothing for a second, or all through a lag spike: there's nothing in those ticks to
+			// gain, and on a bad connection we can't tell well how long it was stuck.
+			if (idleTicks >= 20 || burst && idleSinceGap) {
+				clock = arrival;
+				return;
+			}
 			// The extra ticks get undone every time. The clock isn't wiped: it stays ahead, so the next extra
 			// tick fails too instead of getting another 150 ms for free.
 			clock = arrival + KEEP;
-			boolean burst = gap > 500_000_000L || sinceGap < 20;
 			if (ac.flag(Check.TIMER, burst ? "Blink" : "Timer", 1, "ran " + (ahead / 1_000_000L) + " ms ahead" + (burst ? " after holding its packets" : "")))
 				ac.movement.timerFailed();
 		} else if (ahead > 0) {

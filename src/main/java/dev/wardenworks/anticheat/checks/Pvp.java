@@ -101,6 +101,8 @@ public final class Pvp {
 		if (p instanceof ServerboundPongPacket) {
 			if (act == null || pongChecked) return;
 			pongChecked = true;
+			// Still joining or loading the next world: the client sends its hotbar slot along with the first packets it reads.
+			if (!ac.clientLoaded || ac.clientTicks < 20) return;
 			// A crystal hit, a totem or an anchor from a packet handler is a macro. Anything else might be some client mod.
 			if (!ac.mightBeSpectator() && ac.flag(Check.ORDER, actKind, 1, "answered a ping right after " + act + " in the same tick, so that came from a packet handler, not the keys")) {
 				lock(actKind.equals("Packet Order") ? Lock.SHORT : Lock.FULL);

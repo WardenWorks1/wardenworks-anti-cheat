@@ -35,7 +35,7 @@ public final class AntiCheat {
 		server = s;
 		serverTicks = 0;
 		LogFile.start(s.getServerDirectory());
-		FlagHistory.start(s.getServerDirectory());
+		FlagHistory.start();
 		LogFile.write("Server started. Anti-Cheat " + version() + (config.silent ? " in silent mode" : ""));
 		try {
 			// looks up the game's private fields now, so one that's missing shows at start and not when someone joins
@@ -48,7 +48,6 @@ public final class AntiCheat {
 	public static void stop() {
 		PISTONS.clear();
 		PLAYERS.clear();
-		FlagHistory.save();
 		LogFile.stop();
 		server = null;
 	}

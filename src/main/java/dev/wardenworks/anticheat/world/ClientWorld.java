@@ -310,6 +310,12 @@ public final class ClientWorld {
 		return false;
 	}
 
+	/** Did this block change so lately that the client may only just have got it? */
+	public boolean settled(BlockPos pos) {
+		long k = pos.asLong();
+		return settled.containsKey(k) && ac.clientTicks - settled.get(k) <= SETTLED_TICKS;
+	}
+
 	/** Did a block touching this box change so lately that the client may only just have got it? */
 	public boolean settledIn(AABB box) {
 		if (settled.isEmpty()) return false;

@@ -97,6 +97,9 @@ public final class Movement {
 	private final SimPlayer.Fly[] nextFly = new SimPlayer.Fly[MAX_ALTS + 1];
 	private final SimPlayer.State phaseTmp = new SimPlayer.State(), borderTmp = new SimPlayer.State();
 	private long phaseFlipTick = -1000;
+	/** Client tick it last stopped dead for a tick (see tickInner). */
+	private long deadStopTick = -1000;
+	private static final int DEAD_STOP_EVERY = 20;
 	/** How the state we went on with this tick was run. */
 	private int pFrom, pB, pJd;
 	private boolean pAtk, pUse;
@@ -1176,6 +1179,24 @@ public final class Movement {
 			// may have shown it another one without us seeing.
 			if (found != null && ClientBorder.crosses(mine != null ? mine : ClientBorder.of(s.level()), s.getBoundingBox().deflate(1.0E-4))) borderBack = stopped;
 		}
+		// Some client loses all its speed for one tick now and then with no packet from us (seen on a live server, mostly
+		// right as a screen opens): it stays where it is, then falls or walks on from a standstill. Fine now and then:
+		// it only ever stops. Not after a push (that would be no knockback) or a hit.
+		if (!shadow && claimed == null && bestOff > MATCH && ac.clientTicks - deadStopTick >= DEAD_STOP_EVERY && ac.clientTicks - pushSentTick > 40
+				&& ac.clientTicks - attackTick > 2 && !s.isInWater() && !s.isInLava() && !s.onClimbable() && !s.getAbilities().flying && !s.isFallFlying()) {
+			s.save(phaseTmp);
+			s.load(bestFrom);
+			s.setDeltaMovement(Vec3.ZERO);
+			run(s, pFrom, primaryK, pB, pAtk, pUse, pFly, sprint, pJd);
+			double off = offset(s, null);
+			if (off <= MATCH) {
+				bestOff = off;
+				deadStopTick = ac.clientTicks;
+				ac.note("movement: stopped dead for a tick");
+			} else {
+				s.load(phaseTmp);
+			}
+		}
 		if (ghostOn && !shadow) {
 			// the legit copy goes on its own way, with the same keys and packets
 			s.save(ghostTmp);
@@ -2234,6 +2255,10 @@ public final class Movement {
 				columnAt = ac.clientTicks;
 				columnOff = true;
 			}
+		} else if (ac.entities.solidLeft(reach.inflate(0.1))) {
+			// a boat it stands on or bumps into that's gone here already
+			unsureAt = ac.clientTicks;
+			allow += 0.6;
 		} else if (ac.clientTicks - unsureAt <= 1) {
 			allow += 1.0;
 		} else if (ac.clientTicks - unsureAt == 2 && lastOffset > MATCH) {
@@ -2399,6 +2424,7 @@ public final class Movement {
 		AABB feet = new AABB(at.x - w, at.y - 0.6, at.z - w, at.x + w, at.y + 0.01, at.z + w);
 		if (ac.world.unsureForSim(feet.inflate(0.5)) || ac.world.antiEspFakeIn(feet.inflate(0.1)) || AntiCheat.pistonNear(pl.level(), feet.inflate(2.0)) || lidNear(feet)) return false;
 		if (!pl.level().getEntities(pl, feet.inflate(2.0), e -> !e.isSpectator() && dev.wardenworks.anticheat.platform.V.collides(e, pl)).isEmpty()) return false;
+		if (ac.entities.solidLeft(feet.inflate(0.1))) return false;
 		// Right on top of a block that just went away: it still stood on it. A block the server broke a few ticks after
 		// the client did (it finished it while falling, which is slower) came back on the client in between, and it
 		// landed on that. Falling past one never stops exactly there.

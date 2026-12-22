@@ -83,6 +83,11 @@ public final class AcPlayer {
 	/** The client's own sprint state as it last sent it, and whether we know it (unknown right after a respawn). */
 	public boolean clientSprinting;
 	public boolean sprintKnown = true;
+	/**
+	 * It got a new player object and sent no sprint packet since. That one takes over whether the old one sprinted, and
+	 * our own sprint flag may have turned that back on just before the world change: then it says stop with no start.
+	 */
+	private boolean sprintCarried;
 	/** Client tick it last showed it sprints without telling us (a stop with no start). */
 	public long hidSprintTick = -100_000;
 	/** The hotbar slot the client last sent. */
@@ -532,6 +537,9 @@ public final class AcPlayer {
 	/** Sprint start/stop from the client. Returns true if it should be ignored. */
 	private boolean sprintCommand(boolean start) {
 		lateStage();
+		boolean carried = sprintCarried;
+		sprintCarried = false;
+		if (carried && sprintKnown && !start && !clientSprinting) return movement.sprintCommand(false);
 		if (sprintKnown && clientSprinting == start) {
 			clientSprinting = start;
 			// (Arrow Damage starts a sprint on every shot, standing still)
@@ -615,6 +623,7 @@ public final class AcPlayer {
 			respawnTeleport = Integer.MIN_VALUE;
 			clientSprinting = false;
 			sprintKnown = true;
+			sprintCarried = true;
 		}
 		accepted = t;
 		expectEcho = true;
