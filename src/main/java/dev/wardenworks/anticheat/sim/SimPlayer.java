@@ -511,6 +511,29 @@ public final class SimPlayer extends Player {
 				&& (onClimbable() || wasInPowderSnow && net.minecraft.world.level.block.PowderSnowBlock.canEntityWalkOnPowderSnow(this));
 	}
 
+	/**
+	 * On a ladder or a vine, pushing into a wall or holding jump climbs. That goes by the spot the tick ends at, so a
+	 * mob or a player pushing you a hair further, into the ladder's block or against the wall, starts a climb our copy
+	 * didn't see coming (flagged Fast Climb, standing still with a shop open). So once our copy is where the client
+	 * says it is, this works the climb out again from there. wall: the client says it ran into one, which only counts
+	 * next to a real one.
+	 */
+	void climbFrom(boolean wall) {
+		if (swam || isInWater() || isInLava() || getAbilities().flying || isFallFlying() || wasInPowderSnow
+				|| hasEffect(net.minecraft.world.effect.MobEffects.LEVITATION)) return;
+		double up = verticalCollision ? 0 : wanted.y, g = getGravity();
+		if (up <= 0 && hasEffect(net.minecraft.world.effect.MobEffects.SLOW_FALLING)) g = Math.min(g, 0.01);
+		double climb = (0.2 - g) * 0.98F;
+		Vec3 v = getDeltaMovement();
+		if (onClimbable() && (jumping || wall && (horizontalCollision || besideWall()))) setDeltaMovement(v.x, climb, v.z);
+		else if (Math.abs(v.y - climb) < 1e-6) setDeltaMovement(v.x, (up - g) * 0.98F, v.z);
+	}
+
+	private boolean besideWall() {
+		AABB b = getBoundingBox();
+		return !level().noCollision(this, new AABB(b.minX - 0.02, b.minY + 0.01, b.minZ - 0.02, b.maxX + 0.02, b.maxY - 0.01, b.maxZ + 0.02));
+	}
+
 	/** How far the last tick's move wanted to go, before walls and edges cut it short. */
 	Vec3 wanted = Vec3.ZERO;
 	/** The last tick's move was a swim, in water or lava. Falling into it from above isn't, that tick still moves like in air. */

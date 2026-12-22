@@ -42,6 +42,10 @@ public final class ClientWorld {
 	/** Chunks it had before a respawn: it keeps them when it stays in the same world, so maybe it still has them. */
 	private final LongOpenHashSet maybeKept = new LongOpenHashSet();
 
+	/** Block position -> client tick its newest update counted as received, for the last few ticks. */
+	private final it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap settled = new it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap();
+	private static final int SETTLED_TICKS = 3;
+
 	public ClientWorld(AcPlayer ac) {
 		this.ac = ac;
 		predicted.defaultReturnValue(Integer.MIN_VALUE);
@@ -49,6 +53,7 @@ public final class ClientWorld {
 
 	public void clear() {
 		pending.clear();
+		settled.clear();
 		predicted.clear();
 		putBacks.clear();
 		unsent.clear();
@@ -248,7 +253,8 @@ public final class ClientWorld {
 
 	public void confirmed(int confirmed) {
 		ac.border.confirmed();
-		pending.confirmed(ac.lag, null);
+		if (!settled.isEmpty()) settled.values().removeIf(t -> ac.clientTicks - t > SETTLED_TICKS);
+		pending.confirmed(ac.lag, k -> settled.put(k, ac.clientTicks));
 		// sent with the next broadcast (then it's in pending); anything older was folded into a chunk or never sent
 		if (!unsent.isEmpty()) {
 			long now = dev.wardenworks.anticheat.core.AntiCheat.serverTicks;
@@ -300,6 +306,20 @@ public final class ClientWorld {
 					long k = BlockPos.asLong(x, y, z);
 					if (pending.containsKey(k) || predicted.containsKey(k) || unsent.containsKey(k)) return true;
 					if (antiEsp && ANTI_ESP != null && antiEspDiffers(p, m.set(x, y, z))) return true;
+				}
+		return false;
+	}
+
+	/** Did a block touching this box change so lately that the client may only just have got it? */
+	public boolean settledIn(AABB box) {
+		if (settled.isEmpty()) return false;
+		int x0 = (int) Math.floor(box.minX), y0 = (int) Math.floor(box.minY), z0 = (int) Math.floor(box.minZ);
+		int x1 = (int) Math.floor(box.maxX), y1 = (int) Math.floor(box.maxY), z1 = (int) Math.floor(box.maxZ);
+		for (int x = x0; x <= x1; x++)
+			for (int y = y0; y <= y1; y++)
+				for (int z = z0; z <= z1; z++) {
+					long k = BlockPos.asLong(x, y, z);
+					if (settled.containsKey(k) && ac.clientTicks - settled.get(k) <= SETTLED_TICKS) return true;
 				}
 		return false;
 	}
@@ -367,7 +387,21 @@ public final class ClientWorld {
 	private static Object espLock;
 	private static java.lang.reflect.Method espExisting;
 	private static java.lang.reflect.Field espCaves, espCovered, espPending;
-	private static boolean espTried, espBroken;
+	private static boolean espTried, espBroken, espWarned;
+	/** Server tick to try reading it again after it went wrong once. */
+	private static long espRetryAt = Long.MIN_VALUE;
+
+	private static boolean espOff() {
+		return espBroken || dev.wardenworks.anticheat.core.AntiCheat.serverTicks < espRetryAt;
+	}
+
+	/** Reading it went wrong. That used to turn it off until the next restart, without a word in the log. */
+	private static void espFailed(Throwable t) {
+		espRetryAt = dev.wardenworks.anticheat.core.AntiCheat.serverTicks + 200;
+		if (espWarned) return;
+		espWarned = true;
+		dev.wardenworks.anticheat.core.AntiCheat.LOG.warn("Couldn't read Anti-ESP's hidden blocks, trying again in 10 seconds: {}", (t.getCause() != null ? t.getCause() : t).toString());
+	}
 
 	/**
 	 * Anti-ESP sends hidden cave blocks as stone (deepslate, netherrack, end stone) until the player can see them, and
@@ -377,7 +411,7 @@ public final class ClientWorld {
 	 * have it, this stays off.
 	 */
 	public static boolean antiEspFakes(ServerPlayer p, BlockPos pos) {
-		if (espBroken || !antiEspHolds() || !espInit()) return false;
+		if (espOff() || !antiEspHolds() || !espInit()) return false;
 		try {
 			long key = espChunk(pos.getX() >> 4, pos.getZ() >> 4);
 			int s = (pos.getY() >> 4) - (p.level().getMinY() >> 4);
@@ -391,7 +425,7 @@ public final class ClientWorld {
 			// shown for real a moment ago: the client still has the stone until that gets there
 			return p.connection != null && dev.wardenworks.anticheat.core.AntiCheat.of(p.connection).world.espGoneAt(key, pos.getY() >> 4, i);
 		} catch (Throwable t) {
-			espBroken = true;
+			espFailed(t);
 			return false;
 		}
 	}
@@ -504,7 +538,7 @@ public final class ClientWorld {
 
 	/** Looks at Anti-ESP's fake fill around the player every tick, so nothing it shows for real gets missed. True if it showed some. */
 	private boolean espTick() {
-		if (espTest == null && (espBroken || !antiEspHolds() || !espInit())) {
+		if (espTest == null && (espOff() || !antiEspHolds() || !espInit())) {
 			if (!espNear.isEmpty()) espNear.clear();
 			return false;
 		}
@@ -577,7 +611,7 @@ public final class ClientWorld {
 					}
 			}
 		} catch (Throwable t) {
-			espBroken = true;
+			espFailed(t);
 			espNear.clear();
 		}
 	}

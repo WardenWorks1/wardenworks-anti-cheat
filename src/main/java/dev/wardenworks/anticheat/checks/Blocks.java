@@ -521,7 +521,43 @@ public final class Blocks {
 			b = Math.max(b, fake.getDestroyProgress(pl, level, pos));
 		}
 		pl.setOnGround(ground);
-		return Math.max(a, b);
+		return Math.max(a, b) * dry();
+	}
+
+	/** The last client tick its eyes may have been out of the water. */
+	private long dryAt = -10;
+
+	/**
+	 * Digging with your eyes in water is 5 times slower. The server has water that just flowed over them (you broke the
+	 * block holding it back) before the client does, and until it gets there the client digs at full speed. That
+	 * flagged Haste. So the slow speed only counts once the client surely has the water over its eyes.
+	 */
+	private void checkEyes() {
+		if (dryAt == ac.clientTicks) return;
+		ServerPlayer pl = ac.player();
+		if (pl.isEyeInFluid(net.minecraft.tags.FluidTags.WATER) && surelyWet(pl)) return;
+		dryAt = ac.clientTicks;
+	}
+
+	private boolean surelyWet(ServerPlayer pl) {
+		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
+		for (Vec3 eye : ac.combat.eyes(pl)) {
+			BlockPos at = BlockPos.containing(eye);
+			// the block above decides if the water goes all the way up
+			if (!level.isLoaded(at) || ac.world.unsure(at) || ac.world.unsure(at.above())) return false;
+			var f = level.getFluidState(at);
+			if (!f.is(net.minecraft.tags.FluidTags.WATER) || at.getY() + f.getHeight(level, at) <= eye.y) return false;
+		}
+		return true;
+	}
+
+	/** How much faster it may dig because its eyes were out of the water a moment ago, 1 if they weren't. */
+	private float dry() {
+		ServerPlayer pl = ac.player();
+		checkEyes();
+		if (!pl.isEyeInFluid(net.minecraft.tags.FluidTags.WATER) || ac.clientTicks - dryAt > 2) return 1;
+		double under = pl.getAttributeValue(Attributes.SUBMERGED_MINING_SPEED);
+		return under > 0 && under < 1 ? (float) (1 / under) : 1;
 	}
 
 	private static java.lang.reflect.Method getWorld;
@@ -763,6 +799,7 @@ public final class Blocks {
 			breakNow(pending);
 			pending = null;
 		}
+		checkEyes();
 		haste.tick();
 		fatigue.tick();
 		efficiency.tick();

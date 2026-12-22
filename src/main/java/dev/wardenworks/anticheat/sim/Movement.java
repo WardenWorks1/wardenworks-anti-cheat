@@ -1316,6 +1316,7 @@ public final class Movement {
 			if (history.size() > 10) history.poll();
 		}
 		if (!drop) fluidBump(s, before);
+		if (!drop && p != null) s.climbFrom(saysWall);
 		advantage = Math.max(0, advantage - DECAY);
 		if (advantage == 0) ghostOn = false;
 		if (warmup > 1 || warmup == 1 && ac.lag.has(resetStamp)) warmup--;
@@ -2398,6 +2399,11 @@ public final class Movement {
 		AABB feet = new AABB(at.x - w, at.y - 0.6, at.z - w, at.x + w, at.y + 0.01, at.z + w);
 		if (ac.world.unsureForSim(feet.inflate(0.5)) || ac.world.antiEspFakeIn(feet.inflate(0.1)) || AntiCheat.pistonNear(pl.level(), feet.inflate(2.0)) || lidNear(feet)) return false;
 		if (!pl.level().getEntities(pl, feet.inflate(2.0), e -> !e.isSpectator() && dev.wardenworks.anticheat.platform.V.collides(e, pl)).isEmpty()) return false;
+		// Right on top of a block that just went away: it still stood on it. A block the server broke a few ticks after
+		// the client did (it finished it while falling, which is slower) came back on the client in between, and it
+		// landed on that. Falling past one never stops exactly there.
+		double top = at.y * 16;
+		if (Math.abs(top - Math.rint(top)) < 1e-3 && ac.world.settledIn(new AABB(feet.minX, at.y - 0.1, feet.minZ, feet.maxX, at.y - 0.01, feet.maxZ))) return false;
 		// through our copy, so it counts the blocks the client was sent (fake stone from Anti-ESP is solid to it)
 		return sim != null ? pl.level().noCollision(sim, feet) : pl.level().noCollision(pl, feet);
 	}
