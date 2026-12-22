@@ -31,6 +31,8 @@ public final class Flags {
 		final String type;
 		int count;
 		String detail;
+		/** What it looks like, when staff should hear that now. */
+		String looks;
 		double vl;
 		long firstTick;
 
@@ -74,9 +76,15 @@ public final class Flags {
 		var hook = testHook;
 		if (hook != null) hook.accept(ac, c.id + (type.equals(c.id) ? "" : ": " + type) + ": " + detail);
 		FlagHistory.record(ac.uuid(), ac.name(), c, type, detail);
+		Replay.flagged(ac, type);
 		boolean quiet = cfg.quiet(c.id);
 		String name = ac.name();
 		LogFile.write((quiet ? "[silent] " : "") + name + " failed " + label(c, type) + " (vl " + fmt(after) + "): " + detail + " | " + ac.describe());
+		boolean punish = false;
+		if (!quiet) for (Config.Punish p : cfg.punish) punish |= reached(p, c, before, after);
+		String looks = ac.smart.flagged(ac, c, type, punish);
+		if (looks != null) LogFile.write("  " + name + ": " + looks);
+		FlagHistory.looks(ac.uuid(), ac.smart.text());
 		if (ac.shouldLogContext(c)) LogFile.write(ac.recentPackets());
 		ac.debugLine(label(c, type) + ": " + detail);
 		if (quiet) return false;
@@ -92,12 +100,20 @@ public final class Flags {
 		a.count++;
 		a.detail = detail;
 		a.vl = after;
+		if (looks != null) a.looks = looks;
 
 		for (Config.Punish p : cfg.punish) {
-			if (!p.check.equalsIgnoreCase(c.id) || before >= p.violations || after < p.violations) continue;
-			runCommand(p.command.replace("{player}", name), name, c);
+			if (!reached(p, c, before, after)) continue;
+			String cmd = p.command.replace("{player}", name);
+			// the kick takes them away, so what they did is kept first
+			Replay.punished(ac, cmd.startsWith("/") ? cmd.substring(1) : cmd);
+			runCommand(cmd, name, c);
 		}
 		return true;
+	}
+
+	private static boolean reached(Config.Punish p, Check c, double before, double after) {
+		return p.check.equalsIgnoreCase(c.id) && before < p.violations && after >= p.violations;
 	}
 
 	private static void runCommand(String command, String player, Check c) {
@@ -128,7 +144,7 @@ public final class Flags {
 	}
 
 	private static void send(MinecraftServer s, Alert a) {
-		String text = a.player + " failed " + a.name() + (a.count > 1 ? " x" + a.count : "") + " (" + a.detail + ") vl " + fmt(a.vl);
+		String text = a.player + " failed " + a.name() + (a.count > 1 ? " x" + a.count : "") + " (" + a.detail + ") vl " + fmt(a.vl) + (a.looks == null ? "" : " | " + a.looks);
 		AntiCheat.LOG.info("{}", text);
 		if (!AntiCheat.config.alerts) return;
 		MutableComponent msg = Component.literal("[Anti-Cheat] ").withStyle(ChatFormatting.AQUA)
@@ -138,6 +154,7 @@ public final class Flags {
 				.append(Component.literal(a.type.equals(a.check.id) ? "" : " (" + a.check.id + ")").withStyle(ChatFormatting.GRAY))
 				.append(Component.literal(a.count > 1 ? " x" + a.count : "").withStyle(ChatFormatting.GRAY))
 				.append(Component.literal(" (" + a.detail + ")").withStyle(ChatFormatting.DARK_GRAY))
+				.append(Component.literal(a.looks == null ? "" : "\n  " + a.looks).withStyle(ChatFormatting.YELLOW))
 				//#if MC >= 1.21.5
 				.withStyle(st -> st.withClickEvent(new ClickEvent.RunCommand("/anticheat info " + a.player))
 						.withHoverEvent(new HoverEvent.ShowText(Component.literal("vl " + fmt(a.vl) + "\nClick for /anticheat info " + a.player))));

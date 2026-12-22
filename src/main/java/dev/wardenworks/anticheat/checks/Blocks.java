@@ -66,6 +66,11 @@ public final class Blocks {
 	private static final int MEM = 16;
 	private final BlockPos[] memPos = new BlockPos[MEM];
 	private final long[] memFrom = new long[MEM];
+	/** It finished this one, so the client has air there until we send it something else. */
+	private final boolean[] memDone = new boolean[MEM];
+	/** The dig it stopped last, when, and since when it had been digging that. */
+	private BlockPos abortPos;
+	private long abortTick = -1, abortFrom;
 
 	public Blocks(AcPlayer ac) {
 		this.ac = ac;
@@ -123,10 +128,13 @@ public final class Blocks {
 					digPos = pos;
 					digStart = ac.clientTicks;
 					digRate = rate(pos);
-					// a block that breaks right away leaves the client's remembered spot alone
+					// A block that breaks right away leaves the client's remembered spot alone, and the progress on it too:
+					// it only says it stopped (MultiPlayerGameMode.startDestroyBlock). Digging debris and slipping onto
+					// netherrack for a moment flagged Instant Rebreak.
+					if (abortPos != null && abortTick == ac.clientTicks && digRate >= 1) remember(abortPos, abortFrom);
 					if (airRate(pos) < 1) remember(pos, ac.clientTicks);
 				}
-				Vec3[] eyes = ac.combat.eyes(pl);
+				Vec3[] eyes = ac.combat.blockEyes(pl);
 				Aimed aim = new Aimed(pos, Vec3.atCenterOf(pos), false, eyes, pl.blockInteractionRange(), "started breaking", walls(eyes, pos), false, digBox(dev.wardenworks.anticheat.platform.V.level(pl), pos));
 				aimed.add(aim);
 				if (locked()) return refuse(pos, p.getSequence(), null);
@@ -169,10 +177,18 @@ public final class Blocks {
 							bad = "finished a block it came back to in " + Math.max(ticks, 0) + " ticks, needs " + (int) Math.ceil(1 / Math.max(r, 1e-6));
 						}
 					}
-					if (bad != null && ac.flag(Check.BREAK, "Instant Rebreak", 1, bad)) return refuse(pos, p.getSequence(), null);
+					if (bad != null && ac.flag(Check.BREAK, "Instant Rebreak", 1, bad)) {
+						// it starts over from 0 after any finish, also one we turn down
+						if (i >= 0) {
+							remember(pos, ac.clientTicks + DIG_WAIT);
+							memDone[0] = true;
+						}
+						return refuse(pos, p.getSequence(), null);
+					}
 				}
 				// finishing waits 5 ticks before it digs the same spot again
 				remember(pos, ac.clientTicks + DIG_WAIT);
+				memDone[0] = true;
 				if (again && ac.wrongOrder("Fast Break", "finished two blocks in one tick")) return refuse(pos, p.getSequence(), null);
 				if (ac.movement.surelyUsing() && ac.flag(Check.BUSY, "Multitask", 1, "broke a block while using " + ac.player().getUseItem().getHoverName().getString())) {
 					return refuse(pos, p.getSequence(), null);
@@ -222,8 +238,14 @@ public final class Blocks {
 				g.pastDrop = "breaking a block";
 				if (digPos != null && digPos.equals(pos)) digPos = null;
 				if (startPos != null && startPos.equals(pos)) startPos = null;
-				// it stops at 0 and keeps the spot
-				if (!ac.mightBeCreative()) remember(pos, ac.clientTicks);
+				// it stops at 0 and keeps the spot (unless it went on to one that breaks right away, see above)
+				if (!ac.mightBeCreative()) {
+					int i = mem(pos);
+					abortPos = pos.immutable();
+					abortTick = ac.clientTicks;
+					abortFrom = i >= 0 ? memFrom[i] : ac.clientTicks;
+					remember(pos, ac.clientTicks);
+				}
 				return false;
 			}
 			case RELEASE_USE_ITEM -> {
@@ -274,6 +296,8 @@ public final class Blocks {
 		ServerPlayer pl = ac.player();
 		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
 		String bad = reachAndFace(pos, hit.getDirection(), hit);
+		// it ran into a block here a moment ago that the server doesn't have: it gets told again that there's none, that's all
+		if (bad == null && ac.world.hasGhost(pos) && level.isLoaded(pos) && level.getBlockState(pos).isAir()) return refuse(pos, p.getSequence(), hit.getDirection());
 		// (a block that only just went, like one of the nine a big pickaxe takes, can still be there on their screen)
 		if (bad == null && !ac.world.unsure(pos) && !ac.world.settled(pos) && level.isLoaded(pos)) {
 			BlockState s = level.getBlockState(pos);
@@ -285,7 +309,7 @@ public final class Blocks {
 			}
 		}
 		if (bad != null && ac.flag(Check.PLACE, blockType(bad), 1, bad)) return refuse(pos, p.getSequence(), hit.getDirection());
-		Vec3[] eyes = ac.combat.eyes(pl);
+		Vec3[] eyes = ac.combat.blockEyes(pl);
 		java.util.List<AABB> walls = walls(eyes, pos);
 		// The clicked spot is where the look ray hit, whatever the rotation: a wall on the line from every eye to it
 		// is known right now, so the click is stopped before it opens or places anything.
@@ -354,13 +378,14 @@ public final class Blocks {
 		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
 		double push = ac.combat.pistonPush();
 		double range = pl.blockInteractionRange() + Combat.POS_SLACK + Combat.EPS + push + (pl.isPassenger() ? 1 : 0);
-		Vec3[] eyes = ac.combat.eyes(pl);
+		Vec3[] eyes = ac.combat.blockEyes(pl);
 		AABB box = hit != null ? new AABB(pos) : digBox(level, pos);
 		double best = Double.MAX_VALUE;
 		for (Vec3 e : eyes) best = Math.min(best, hit != null ? e.distanceTo(hit.getLocation()) : Combat.distance(e, box));
 		if (best > range) return String.format(Locale.ROOT, "%.2f blocks away, max %.2f", best, pl.blockInteractionRange());
 		if (hit != null && hit.isInside()) return null;
-		if (ac.world.unsure(pos)) return null;
+		// (a block only it has, or Anti-ESP's fake stone: it may be crawling under that while the server has it standing in it)
+		if (ac.world.unsure(pos) || ac.world.hasGhost(pos) || dev.wardenworks.anticheat.world.ClientWorld.antiEspFakesShape(pl, pos)) return null;
 		// The face the ray went into points toward the eye. With the outline's own bounds, so odd shapes are fine.
 		VoxelShape shape = level.getBlockState(pos).getShape(level, pos, CollisionContext.of(pl));
 		AABB b = shape.isEmpty() ? box : shape.bounds().move(pos);
@@ -395,15 +420,27 @@ public final class Blocks {
 		for (int j = i; j > 0; j--) {
 			memPos[j] = memPos[j - 1];
 			memFrom[j] = memFrom[j - 1];
+			memDone[j] = memDone[j - 1];
 		}
 		memPos[0] = pos.immutable();
 		memFrom[0] = from;
+		memDone[0] = false;
 	}
 
-	/** A block update for this spot went out: the client can only dig what it has, so it counts from here. */
-	public void blockSent(BlockPos pos) {
+	/**
+	 * A block update for this spot went out. If it finished that one the client had air there, and it can only dig what
+	 * it has, so it counts from the first one that puts a block there. One it's still digging keeps its progress: every
+	 * right click gets the clicked block sent again, and mining while right clicking flagged Instant Rebreak.
+	 */
+	public void blockSent(BlockPos pos, BlockState state) {
 		int i = mem(pos);
-		if (i >= 0) memFrom[i] = Math.max(memFrom[i], ac.clientTicks - 1);
+		if (i < 0) return;
+		if (state.isAir() || state.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock) {
+			memDone[i] = true;
+		} else if (memDone[i]) {
+			memDone[i] = false;
+			memFrom[i] = Math.max(memFrom[i], ac.clientTicks - 1);
+		}
 	}
 
 	/** The client's break speed per tick in the air, its slowest (besides water). */
@@ -511,8 +548,9 @@ public final class Blocks {
 		if (s.isAir()) return 1;
 		// With Anti-ESP on, a block the player can't see yet is fake stone on the client (deepslate below y 0,
 		// netherrack, end stone), and it digs at that speed until the real block gets there. Ore under fake stone
-		// breaks twice as fast as the real ore, which flagged Fast Break.
-		BlockState fake = dev.wardenworks.anticheat.world.ClientWorld.antiEspHolds() ? antiEspFill(level, pos) : null;
+		// breaks twice as fast as the real ore, which flagged Fast Break. Only where this player has (or may still have)
+		// that stone, or obsidian could be dug at the speed of stone anywhere.
+		BlockState fake = dev.wardenworks.anticheat.world.ClientWorld.antiEspFakes(pl, pos) ? antiEspFill(level, pos) : null;
 		boolean ground = pl.onGround();
 		float a = s.getDestroyProgress(pl, level, pos);
 		pl.setOnGround(true);

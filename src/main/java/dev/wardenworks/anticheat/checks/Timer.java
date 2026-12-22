@@ -91,6 +91,11 @@ public final class Timer {
 		answered = sentNanos;
 	}
 
+	/** Undone ticks this far apart are from two connection drops (one is at least {@link #BANK_STALL} long). */
+	private static final long DROP_APART = 2_000_000_000L, DROP_AGAIN = 60_000_000_000L;
+	private boolean dropped;
+	private long droppedAt;
+
 	/** idle: it stayed where it was this tick and didn't dig, hit, use or click anything. */
 	public void tickEnd(long arrival, boolean idle) {
 		if (!started || rateStamp >= 0 || !ac.on(Check.TIMER)) {
@@ -145,6 +150,20 @@ public final class Timer {
 			// gain, and on a bad connection we can't tell well how long it was stuck.
 			if (idleTicks >= 20 || burst && idleSinceGap) {
 				clock = arrival;
+				return;
+			}
+			// Stuck for longer than what can be made up for, and its answers to our pings were stuck just as long: the
+			// connection dropped for seconds and now lets it all go at once. The extra ticks are undone, so holding
+			// packets back that long gets a cheat nothing, but once is no flag. Again within a minute is, once per drop.
+			if (spare > 0) {
+				spare = Math.max(0, spare - ahead);
+				clock = arrival;
+				long since = dropped ? arrival - droppedAt : Long.MAX_VALUE;
+				dropped = true;
+				droppedAt = arrival;
+				boolean again = since > DROP_APART && since < DROP_AGAIN;
+				if (again ? ac.flag(Check.TIMER, "Blink", 1, "held its packets for seconds, twice in a minute") : !dev.wardenworks.anticheat.core.AntiCheat.config.quiet(Check.TIMER.id))
+					ac.movement.timerFailed();
 				return;
 			}
 			// The extra ticks get undone every time. The clock isn't wiped: it stays ahead, so the next extra

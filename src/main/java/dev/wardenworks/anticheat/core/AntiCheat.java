@@ -36,6 +36,7 @@ public final class AntiCheat {
 		serverTicks = 0;
 		LogFile.start(s.getServerDirectory());
 		FlagHistory.start();
+		Replay.clear();
 		LogFile.write("Server started. Anti-Cheat " + version() + (config.silent ? " in silent mode" : ""));
 		try {
 			// looks up the game's private fields now, so one that's missing shows at start and not when someone joins
@@ -47,6 +48,8 @@ public final class AntiCheat {
 
 	public static void stop() {
 		PISTONS.clear();
+		dev.wardenworks.anticheat.cmd.ReplayShow.stopAll();
+		Replay.clear();
 		PLAYERS.clear();
 		LogFile.stop();
 		server = null;
@@ -71,6 +74,11 @@ public final class AntiCheat {
 		return ac;
 	}
 
+	/** Everyone who's online. */
+	static java.util.Collection<AcPlayer> all() {
+		return PLAYERS.values();
+	}
+
 	public static @Nullable AcPlayer of(ServerPlayer p) {
 		return p.connection == null ? null : of(p.connection);
 	}
@@ -84,8 +92,18 @@ public final class AntiCheat {
 		if (ac != null) ac.left();
 	}
 
+	private static long lastTickNanos, frozeTick = -1000;
+
+	/** The server stood still for a moment in the last 2 seconds, or did just now. */
+	static boolean froze() {
+		return serverTicks - frozeTick <= 40 || lastTickNanos != 0 && System.nanoTime() - lastTickNanos > 300_000_000L;
+	}
+
 	public static void endTick(MinecraftServer s) {
 		serverTicks++;
+		long nanos = System.nanoTime();
+		if (lastTickNanos != 0 && nanos - lastTickNanos > 300_000_000L) frozeTick = serverTicks;
+		lastTickNanos = nanos;
 		for (ServerPlayer p : s.getPlayerList().getPlayers()) {
 			if (p.connection == null) continue;
 			try {
@@ -100,6 +118,7 @@ public final class AntiCheat {
 		Flags.tick(s);
 		FlagHistory.tick();
 		dev.wardenworks.anticheat.cmd.FlaggedMenu.tick();
+		dev.wardenworks.anticheat.cmd.ReplayShow.tick();
 		if ((serverTicks & 15) == 0) prunePistons();
 		if ((serverTicks & 3) == 0) pruneHarmless();
 		if ((serverTicks & 255) == 0) PLAYERS.keySet().removeIf(c -> !c.isAcceptingMessages() && c.player.isRemoved());
@@ -209,6 +228,19 @@ public final class AntiCheat {
 			lastBug = now;
 			LOG.error("Bug in {} (please report it):", where, t);
 		}
-		LogFile.write("BUG in " + where + ": " + t);
+		// The same one every tick for every player made the log too big to open: once a minute each, with how many there were.
+		String what = "BUG in " + where + ": " + t.getClass().getSimpleName();
+		synchronized (BUGS) {
+			if (BUGS.size() > 200) BUGS.clear();
+			long[] seen = BUGS.computeIfAbsent(what, k -> new long[2]);
+			seen[1]++;
+			if (seen[0] != 0 && now - seen[0] < 60_000) return;
+			LogFile.write("BUG in " + where + ": " + t + (seen[1] > 1 ? " (" + seen[1] + " times)" : ""));
+			seen[0] = now;
+			seen[1] = 0;
+		}
 	}
+
+	/** Our own bugs lately: what, when it was last logged, and how many since. */
+	private static final java.util.Map<String, long[]> BUGS = new java.util.HashMap<>();
 }

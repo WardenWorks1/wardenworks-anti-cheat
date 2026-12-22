@@ -70,7 +70,16 @@ public final class Pvp {
 	/** This tick: the first action that only comes from inside a tick, and what cheat it would be. */
 	private @Nullable String act;
 	private String actKind = "";
-	private boolean pongChecked;
+	private boolean pongChecked, pongBefore;
+	/**
+	 * Pings answered right after an action, less a quarter for every action where the answer came before it like in
+	 * vanilla. Some client mods answer from the network thread, so now and then one lands in the middle of a tick (3 of
+	 * about 40 digs for one player on a live server). What really comes from a packet handler has one after it nearly
+	 * every time.
+	 */
+	private double oddPongs;
+	/** It had one of those and then went on like vanilla: a mod like that, so one alone means nothing. */
+	private boolean strayPongs;
 	/** Refuses hits, clicks, uses and hand swaps. */
 	private final Lock lock = new Lock();
 	/** Hits on entities whose spawn ping wasn't answered yet: flagged once it is, unless it got lost. */
@@ -99,10 +108,13 @@ public final class Pvp {
 	/** Every incoming packet, before the checks that handle it. */
 	public void seen(Packet<?> p) {
 		if (p instanceof ServerboundPongPacket) {
+			if (act == null) pongBefore = true;
 			if (act == null || pongChecked) return;
 			pongChecked = true;
 			// Still joining or loading the next world: the client sends its hotbar slot along with the first packets it reads.
 			if (!ac.clientLoaded || ac.clientTicks < 20) return;
+			oddPongs = Math.min(3, oddPongs + 1);
+			if (oddPongs < 2 && (strayPongs || actKind.equals("Packet Order"))) return;
 			// A crystal hit, a totem or an anchor from a packet handler is a macro. Anything else might be some client mod.
 			if (!ac.mightBeSpectator() && ac.flag(Check.ORDER, actKind, 1, "answered a ping right after " + act + " in the same tick, so that came from a packet handler, not the keys")) {
 				lock(actKind.equals("Packet Order") ? Lock.SHORT : Lock.FULL);
@@ -324,8 +336,12 @@ public final class Pvp {
 		crystalBox = null;
 		block = null;
 		blockAnchor = false;
+		if (act != null && pongBefore && !pongChecked && oddPongs > 0) {
+			oddPongs = Math.max(0, oddPongs - 0.25);
+			if (oddPongs == 0) strayPongs = true;
+		}
 		act = null;
 		actKind = "";
-		pongChecked = false;
+		pongChecked = pongBefore = false;
 	}
 }

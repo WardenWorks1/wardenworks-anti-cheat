@@ -19,8 +19,10 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockPistonExtendEvent;
 import org.bukkit.event.block.BlockPistonRetractEvent;
+import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
@@ -132,6 +134,7 @@ public final class Impl implements Entry, Listener {
 
 	@EventHandler(priority = EventPriority.MONITOR)
 	public void onQuit(PlayerQuitEvent e) {
+		dev.wardenworks.anticheat.cmd.ReplayShow.quit(e.getPlayer());
 		ServerPlayer p = Perms.handle(e.getPlayer());
 		if (p.connection != null) AntiCheat.leave(p.connection);
 	}
@@ -144,6 +147,24 @@ public final class Impl implements Entry, Listener {
 	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
 	public void onPistonRetract(BlockPistonRetractEvent e) {
 		pistons(e.getBlock(), e.getDirection(), e.getBlocks());
+	}
+
+	/** Blocks players break and place, for /anticheat replay. */
+	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+	public void onBreak(BlockBreakEvent e) {
+		changed(e.getPlayer(), e.getBlock(), e.getBlock().getBlockData(), AIR);
+	}
+
+	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+	public void onPlace(BlockPlaceEvent e) {
+		changed(e.getPlayer(), e.getBlock(), e.getBlockReplacedState().getBlockData(), e.getBlock().getBlockData());
+	}
+
+	private static final org.bukkit.block.data.BlockData AIR = org.bukkit.Material.AIR.createBlockData();
+
+	private static void changed(org.bukkit.entity.Player who, Block b, org.bukkit.block.data.BlockData before, org.bukkit.block.data.BlockData after) {
+		ServerPlayer p = Perms.handle(who);
+		if (p.connection != null) AntiCheat.of(p.connection).replay.block(b.getX(), b.getY(), b.getZ(), before, after);
 	}
 
 	/** Blocks a piston moves (and its head): they move for 2 ticks, the client may show it a bit longer. */
@@ -165,7 +186,7 @@ public final class Impl implements Entry, Listener {
 
 	private static Method worldHandle;
 
-	static ServerLevel level(World w) {
+	public static ServerLevel level(World w) {
 		try {
 			if (worldHandle == null || worldHandle.getDeclaringClass() != w.getClass()) worldHandle = w.getClass().getMethod("getHandle");
 			return (ServerLevel) worldHandle.invoke(w);

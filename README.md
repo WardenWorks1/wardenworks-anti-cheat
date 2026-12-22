@@ -36,6 +36,7 @@ Mods that swap totems or armor with no inventory open will get flagged. Put `"In
 
 - `/anticheat flags off`: stop seeing flags in chat, only for you. `/anticheat flags on` brings them back
 - `/anticheat flagged`: menu with everyone online who got flagged lately and when. Players who left show up again once they join back, and it starts empty after a restart. Filter by time and type of check. Click a head for their last flags, right click for info, shift click to teleport to them. Older flags are in the daily files in `logs/wardenworks-anti-cheat`.
+- `/anticheat replay <player>`: watch the last 20 seconds before the anti-cheat kicked someone or they got a lot of flags. Puts you in spectator mode there and back after. `/anticheat replay stop` ends it early. They're gone after a restart.
 - `/anticheat info <player>`: ping, violations, what the movement check sees
 - `/anticheat debug <player>`: shows that player's checks in your action bar
 - `/anticheat checks`: every check and if it's on
@@ -46,13 +47,14 @@ Mods that swap totems or armor with no inventory open will get flagged. Put `"In
 Works with LuckPerms or any other permissions plugin. Without one, ops get alerts and admin.
 
 - `wardenworks.anticheat.alerts`: alerts and /anticheat
-- `wardenworks.anticheat.admin`: debug and reload
+- `wardenworks.anticheat.admin`: replay, debug and reload
 - `wardenworks.anticheat.bypass`: never checked (nobody has it by default)
 
 ## Config
 
 The file has a comment on every setting. The ones you'll probably touch:
 
+- `smart`: flags say what they look like in plain words, like "Pretty sure it's Scaffold. They placed 19 blocks in 3 seconds and didn't look at 18 of them." (on). Only changes what you read, not what gets caught.
 - `setbacks`: put bad movement back (on)
 - `cancelBadHits`: cancel hits that couldn't happen (on)
 - `checkCreative`: creative players are skipped unless this is on

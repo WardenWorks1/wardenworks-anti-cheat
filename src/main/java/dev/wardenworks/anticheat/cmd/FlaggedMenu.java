@@ -219,6 +219,7 @@ public final class FlaggedMenu extends ChestMenu {
 					.append(Component.literal(ev.kind().equals(ev.c) ? "" : " (" + ev.c + ")").withStyle(ChatFormatting.DARK_GRAY))
 					.append(Component.literal(" " + ev.d).withStyle(ChatFormatting.GRAY));
 		}
+		if (AntiCheat.config.smart && !e.looks.isEmpty()) msg.append(Component.literal("\n" + e.looks).withStyle(ChatFormatting.YELLOW));
 		if (n == 0) msg.append(gray(" none for " + kind.label));
 		viewer.sendSystemMessage(msg);
 	}
@@ -288,6 +289,7 @@ public final class FlaggedMenu extends ChestMenu {
 		lore.add(gray("Last flag: ").append(Component.literal(r.last.kind()).withStyle(plain(ChatFormatting.RED)))
 				.append(gray((r.last.kind().equals(r.last.c) ? "" : " (" + r.last.c + ")") + ", " + ago(ago))));
 		for (String line : wrap(r.last.d, 38)) lore.add(Component.literal(line).withStyle(plain(ChatFormatting.DARK_GRAY)));
+		if (AntiCheat.config.smart) for (String line : wrap(r.e.looks, 38, 5)) lore.add(Component.literal(line).withStyle(plain(ChatFormatting.YELLOW)));
 		lore.add(Component.empty());
 		lore.add(gray("Flags: ").append(Component.literal(String.valueOf(r.total)).withStyle(ChatFormatting.WHITE)).append(gray(" in the " + time.label)));
 		StringBuilder top = new StringBuilder();
@@ -364,9 +366,13 @@ public final class FlaggedMenu extends ChestMenu {
 
 	/** Splits on spaces so long details don't run off the screen. At most two lines. */
 	static List<String> wrap(String text, int width) {
-		List<String> out = new ArrayList<>(2);
+		return wrap(text, width, 2);
+	}
+
+	private static List<String> wrap(String text, int width, int max) {
+		List<String> out = new ArrayList<>(max);
 		String rest = text;
-		while (!rest.isEmpty() && out.size() < 2) {
+		while (!rest.isEmpty() && out.size() < max) {
 			if (rest.length() <= width) {
 				out.add(rest);
 				break;
@@ -375,7 +381,7 @@ public final class FlaggedMenu extends ChestMenu {
 			if (cut <= 0) cut = width;
 			String line = rest.substring(0, cut);
 			rest = rest.substring(cut).trim();
-			if (out.size() == 1 && !rest.isEmpty()) line = line + "...";
+			if (out.size() == max - 1 && !rest.isEmpty()) line = line + "...";
 			out.add(line);
 		}
 		return out;

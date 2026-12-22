@@ -207,11 +207,11 @@ public final class Outgoing {
 			case ClientboundTickingStatePacket t -> ac.timer.tickRateSent(t.tickRate(), t.isFrozen());
 			case ClientboundBlockUpdatePacket b -> {
 				ac.world.block(b.getPos(), b.getBlockState());
-				ac.blocks.blockSent(b.getPos());
+				ac.blocks.blockSent(b.getPos(), b.getBlockState());
 			}
 			case ClientboundSectionBlocksUpdatePacket b -> b.runUpdates((pos, state) -> {
 				ac.world.block(pos, state);
-				ac.blocks.blockSent(pos);
+				ac.blocks.blockSent(pos, state);
 			});
 			case ClientboundLevelChunkWithLightPacket ch -> ac.world.chunk(ch.getX(), ch.getZ());
 			case ClientboundForgetLevelChunkPacket f -> ac.world.forget(dev.wardenworks.anticheat.platform.V.x(f.pos()), dev.wardenworks.anticheat.platform.V.z(f.pos()));

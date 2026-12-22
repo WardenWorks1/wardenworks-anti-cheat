@@ -1527,13 +1527,14 @@ final class Scenarios {
 			speed(b, 3.0, 10);
 			r.check(pace(b, 0.1));
 		}));
-		l.add(new Scenario("x_blink", 220, r -> {
-			// holds every packet for 5 s while sprinting, then lets them all go at once
+		l.add(new Scenario("x_blink", 340, r -> {
+			// holds every packet for 5 s while sprinting, then lets them all go at once, twice (once could be a connection
+			// that dropped: undone, but no flag)
 			Bot b = r.bot("", 0.5, 0, -15.5, 0, 30, 0);
 			b.expect = "Timer";
 			b.script = (bb, t) -> {
 				bb.press(true, false, false, false, false, false, true);
-				if (t == 40) bb.stallUntil = System.nanoTime() + 5_000_000_000L;
+				if (t == 40 || t == 180) bb.stallUntil = System.nanoTime() + 5_000_000_000L;
 			};
 			// 3 s can't be told from lag; past that the held moves get undone (it gets put back)
 			r.check(() -> b.teleports == 0 ? "the server took all of its held moves" : null);

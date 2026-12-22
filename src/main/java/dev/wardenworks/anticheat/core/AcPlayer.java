@@ -52,6 +52,10 @@ public final class AcPlayer {
 	public final Blocks blocks = new Blocks(this);
 	public final InvMove invMove = new InvMove(this);
 	public final Pvp pvp = new Pvp(this);
+	/** Its last 20 seconds, for /anticheat replay. */
+	public final Replay.Track replay = new Replay.Track();
+	/** What its flags look like, in plain words. */
+	public final Smart smart = new Smart();
 
 	private final double[] vl = new double[Check.values().length];
 	private final long[] vlTime = new long[Check.values().length];
@@ -113,6 +117,8 @@ public final class AcPlayer {
 		/** Movements this tick: where the player was before the first, how far up and sideways they went from there, and an "on the ground" with no position among them. */
 		public @Nullable Vec3 moveStart;
 		public double moveRise, moveSide;
+		/** The extra movement got flagged and counts for nothing. */
+		public boolean extraRefused;
 		public boolean groundOnly;
 		public int attackTarget = -1;
 		public boolean swingOwed;
@@ -220,6 +226,7 @@ public final class AcPlayer {
 	private boolean gone;
 
 	void left() {
+		Replay.left(this);
 		gone = true;
 		movement.left();
 	}
@@ -404,6 +411,7 @@ public final class AcPlayer {
 			flag(Check.PONG, "Ping Spoof", 1, "no answer to a ping for " + waiting / 1000 + " s while still playing");
 		}
 		movement.endServerTick();
+		Replay.tick(this);
 	}
 
 	// ------------------------------------------------------------ incoming packets (called by Incoming)
@@ -411,11 +419,14 @@ public final class AcPlayer {
 	/** Every incoming game packet, in order, on the server thread, before vanilla handles it. */
 	public void seen(Packet<?> p) {
 		notePacket(p);
+		replay.seen(conn.player, p);
+		smart.seen(this, p);
 	}
 
 	/** A tick end packet: the client finished a tick. */
 	public void tickEnd(long arrivedNanos) {
 		lastTickEndNanos = arrivedNanos;
+		smart.tickEnd(this);
 		if (group.swingOwed && !mightBeSpectator()) combat.noSwing();
 		if (group.moves == 0) movement.tickWithoutMove();
 		invMove.tickEnd();
@@ -696,8 +707,12 @@ public final class AcPlayer {
 			} else if (p.isOnGround() && !conn.player.onGround()) {
 				group.groundOnly = true;
 			}
-			if (group.moves == 2) flag(Check.BADPACKETS, extraMoveName(), 1, "two movements in one tick");
+			if (group.moves == 2) group.extraRefused = flag(Check.BADPACKETS, extraMoveName(), 1, "two movements in one tick");
 			lateStage();
+			// One more that stays on the same spot isn't a tick of moving: a mod turning to where it's about to place, or a
+			// ground claim. Worked out as a tick it looked like stopping dead in mid-jump, so the same thing got flagged
+			// again as Air Stop and the player pulled back. The turn itself never reaches the server.
+			if (group.moves >= 2 && movement.sameSpot(p) && (group.extraRefused || p.isOnGround() == conn.player.onGround())) return group.extraRefused;
 		}
 		invMove.moved(p, echo);
 		return movement.move(p, echo);

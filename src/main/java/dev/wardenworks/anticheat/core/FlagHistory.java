@@ -42,6 +42,8 @@ public final class FlagHistory {
 		public String name;
 		/** Oldest first. */
 		public List<Event> events = new ArrayList<>();
+		/** What it all looks like in plain words, "" if there's nothing to say. */
+		public String looks = "";
 
 		public UUID id() {
 			return UUID.fromString(uuid);
@@ -88,6 +90,11 @@ public final class FlagHistory {
 		e.name = name;
 		e.events.add(new Event(System.currentTimeMillis(), c.id, type.equals(c.id) ? null : type, detail.length() > 120 ? detail.substring(0, 117) + "..." : detail));
 		if (e.events.size() > PER_PLAYER) e.events.subList(0, e.events.size() - PER_PLAYER).clear();
+	}
+
+	static void looks(UUID id, String text) {
+		Entry e = ENTRIES.get(id);
+		if (e != null && !text.isEmpty()) e.looks = text;
 	}
 
 	/** A fresh start: nobody is in it until they get flagged. */

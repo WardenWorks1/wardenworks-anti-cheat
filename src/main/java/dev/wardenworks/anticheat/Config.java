@@ -34,6 +34,7 @@ public final class Config {
 	public boolean enabled = true;
 	public boolean silent = false;
 	public boolean alerts = true;
+	public boolean smart = true;
 	public boolean setbacks = true;
 	public boolean cancelBadHits = true;
 	public boolean checkCreative = false;
@@ -137,6 +138,11 @@ public final class Config {
 				  // Everyone can turn them off for themselves with /anticheat flags off.
 				  "alerts": %s,
 
+				  // Says in plain words what a flag looks like, going by what the player was doing. Like "Pretty sure
+				  // it's Scaffold. They placed 19 blocks in 3 seconds and didn't look at 18 of them." Only changes what
+				  // you read, the same things get caught with it off.
+				  "smart": %s,
+
 				  // Bad movement gets put back to where a normal client would be.
 				  "setbacks": %s,
 
@@ -178,7 +184,7 @@ public final class Config {
 				  // Random id for this server, made automatically. Don't share it.
 				  "statsServerId": %s
 				}
-				""".formatted(enabled, silent, alerts, setbacks, cancelBadHits, checkCreative, maxPing, maxPacketsPerSecond,
+				""".formatted(enabled, silent, alerts, smart, setbacks, cancelBadHits, checkCreative, maxPing, maxPacketsPerSecond,
 				tabCompletesPerSecond, strings(disabledChecks), strings(silentChecks), punishJson(), strings(disabledWorlds),
 				stats, GSON.toJson(statsUrl), GSON.toJson(statsServerId));
 	}

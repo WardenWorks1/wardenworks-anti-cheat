@@ -288,16 +288,34 @@ public final class Combat {
 	 * flagged Scaffold.</li>
 	 * <li>Where it may have jumped back to when the server put a block back (see {@link
 	 * dev.wardenworks.anticheat.world.ClientWorld#changedFrom}).</li>
+	 * <li>Where a shulker box opening under or next to it shoved it.</li>
 	 * </ul>
 	 * The client picks with the pose it has, and the server works its own out a tick or so later. Standing and
 	 * crouching are always there; swimming, crawling and gliding (eyes at 0.4) only when it could be in one.
 	 */
 	Vec3[] eyes(ServerPlayer p) {
-		double[] h = {p.getEyeHeight(Pose.STANDING), p.getEyeHeight(Pose.CROUCHING), p.getEyeHeight(), lastEye, mayBeLow(p) ? p.getEyeHeight(Pose.SWIMMING) : 0};
+		return eyes(p, mayBeLow(p));
+	}
+
+	/**
+	 * The same for clicking and digging blocks. A block that comes back into the client's body (one it dug that the
+	 * server hadn't finished) leaves no room to stand or crouch, so it crawls, and the server may have air there. That
+	 * flagged Nuker.
+	 */
+	Vec3[] blockEyes(ServerPlayer p) {
+		Vec3 at = clientSpot();
+		double w = p.getBbWidth() / 2;
+		AABB body = new AABB(at.x - w, at.y + 0.61, at.z - w, at.x + w, at.y + 1.49, at.z + w);
+		return eyes(p, mayBeLow(p) || ac.world.unsureIn(body) || ac.world.settledIn(body) || ac.world.hasGhostIn(body) || ac.world.antiEspFakeIn(body));
+	}
+
+	private Vec3[] eyes(ServerPlayer p, boolean low) {
+		double[] h = {p.getEyeHeight(Pose.STANDING), p.getEyeHeight(Pose.CROUCHING), p.getEyeHeight(), lastEye, low ? p.getEyeHeight(Pose.SWIMMING) : 0};
 		ArrayList<Vec3> spots = new ArrayList<>(3);
 		spots.add(p.position());
 		spots.add(clientSpot());
 		ac.world.putBackSpots(clientSpot(), spots);
+		ac.movement.lidSpots(clientSpot(), spots);
 		ArrayList<Vec3> eyes = new ArrayList<>(8);
 		for (int i = 0; i < spots.size(); i++) {
 			Vec3 at = spots.get(i);

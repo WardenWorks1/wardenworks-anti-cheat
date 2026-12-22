@@ -7,14 +7,14 @@ authors: [WardenWorks]
 softdepend: [floodgate, Geyser-Spigot, ViaVersion]
 commands:
   anticheat:
-    description: Flags on or off, flagged players, info, debug, checks and reload.
-    usage: /anticheat [flags on|flags off|flagged|info <player>|debug <player>|checks|reload]
+    description: Flags on or off, flagged players, replays, info, debug, checks and reload.
+    usage: /anticheat [flags on|flags off|flagged|replay <player>|info <player>|debug <player>|checks|reload]
 permissions:
   wardenworks.anticheat.alerts:
     description: See alerts and use /anticheat.
     default: op
   wardenworks.anticheat.admin:
-    description: /anticheat debug and reload.
+    description: /anticheat replay, debug and reload.
     default: op
   wardenworks.anticheat.bypass:
     description: Never checked.
