@@ -1182,17 +1182,28 @@ public final class Movement {
 		// Some client loses all its speed for one tick now and then with no packet from us (seen on a live server, mostly
 		// right as a screen opens): it stays where it is, then falls or walks on from a standstill. Fine now and then:
 		// it only ever stops. Not after a push (that would be no knockback) or a hit.
-		if (!shadow && claimed == null && bestOff > MATCH && ac.clientTicks - deadStopTick >= DEAD_STOP_EVERY && ac.clientTicks - pushSentTick > 40
+		// Another loses only its side speed, in the air a few ticks after letting go of the keys, and falls on like normal.
+		boolean sideStop = claimed != null && !bestFrom.onGround && !input.forward() && !input.backward() && !input.left() && !input.right();
+		if (!shadow && (claimed == null || sideStop) && bestOff > MATCH && ac.clientTicks - deadStopTick >= DEAD_STOP_EVERY && ac.clientTicks - pushSentTick > 40
 				&& ac.clientTicks - attackTick > 2 && !s.isInWater() && !s.isInLava() && !s.onClimbable() && !s.getAbilities().flying && !s.isFallFlying()) {
 			s.save(phaseTmp);
 			s.load(bestFrom);
-			s.setDeltaMovement(Vec3.ZERO);
+			Vec3 had = s.getDeltaMovement();
+			s.setDeltaMovement(0, sideStop ? had.y : 0, 0);
 			run(s, pFrom, primaryK, pB, pAtk, pUse, pFly, sprint, pJd);
-			double off = offset(s, null);
+			double off = offset(s, claimed);
 			if (off <= MATCH) {
 				bestOff = off;
 				deadStopTick = ac.clientTicks;
-				ac.note("movement: stopped dead for a tick");
+				if (sideStop) {
+					// it may only have held still and go on with the speed it had
+					if (nextAlts[0] == null) nextAlts[0] = new SimPlayer.State();
+					s.save(nextAlts[0]);
+					nextAlts[0].delta = new Vec3(had.x * 0.91, nextAlts[0].delta.y, had.z * 0.91);
+					nextK[0] = primaryK;
+					newAlts = 1;
+				}
+				ac.note(sideStop ? "movement: lost its side speed" : "movement: stopped dead for a tick");
 			} else {
 				s.load(phaseTmp);
 			}
@@ -1700,7 +1711,9 @@ public final class Movement {
 		// or broken on the server, the update not there yet). Our copy goes on from the ground too, or the next tick
 		// it would get air speed and air friction and be off (after starting over, or a block vanishing under it).
 		boolean under = saysGround && (!sim.level().noCollision(sim, sim.getBoundingBox().move(0, -0.01, 0))
-				|| ac.world.unsureForSim(sim.getBoundingBox().move(0, -0.5, 0)) || ac.world.antiEspFakeIn(sim.getBoundingBox().move(0, -0.5, 0)));
+				|| ac.world.unsureForSim(sim.getBoundingBox().move(0, -0.5, 0)) || ac.world.antiEspFakeIn(sim.getBoundingBox().move(0, -0.5, 0))
+				// (a 3x3 pickaxe takes the block below a few ticks later, right as it lands there: it fell on as if it never had)
+				|| onJustGone(target, sim.getBbWidth() / 2 + 0.01));
 		if (under && !sim.onGround()) {
 			sim.setOnGround(true);
 			Vec3 w = sim.getDeltaMovement();
@@ -2255,8 +2268,8 @@ public final class Movement {
 				columnAt = ac.clientTicks;
 				columnOff = true;
 			}
-		} else if (ac.entities.solidLeft(reach.inflate(0.1))) {
-			// a boat it stands on or bumps into that's gone here already
+		} else if (ac.entities.solidLeft(reach.inflate(0.3, 0.1, 0.3))) {
+			// a boat it stands on or bumps into that's gone here already (reach has no room for the step its keys add)
 			unsureAt = ac.clientTicks;
 			allow += 0.6;
 		} else if (ac.clientTicks - unsureAt <= 1) {
@@ -2428,10 +2441,15 @@ public final class Movement {
 		// Right on top of a block that just went away: it still stood on it. A block the server broke a few ticks after
 		// the client did (it finished it while falling, which is slower) came back on the client in between, and it
 		// landed on that. Falling past one never stops exactly there.
-		double top = at.y * 16;
-		if (Math.abs(top - Math.rint(top)) < 1e-3 && ac.world.settledIn(new AABB(feet.minX, at.y - 0.1, feet.minZ, feet.maxX, at.y - 0.01, feet.maxZ))) return false;
+		if (onJustGone(at, w)) return false;
 		// through our copy, so it counts the blocks the client was sent (fake stone from Anti-ESP is solid to it)
 		return sim != null ? pl.level().noCollision(sim, feet) : pl.level().noCollision(pl, feet);
+	}
+
+	/** Is this right on top of a block that changed so lately that the client may still have had it? w: half its width. */
+	private boolean onJustGone(Vec3 at, double w) {
+		double top = at.y * 16;
+		return Math.abs(top - Math.rint(top)) < 1e-3 && ac.world.settledIn(new AABB(at.x - w, at.y - 0.1, at.z - w, at.x + w, at.y - 0.01, at.z + w));
 	}
 
 	/** The last spot it was at in a chunk its client had (or may have had). */
