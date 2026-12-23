@@ -6,7 +6,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.server.level.ServerPlayer;
 import org.jetbrains.annotations.Nullable;
 
-/** Players the exact checks can't be used on: fake players, Bedrock players, other client versions. */
+/** Who gets checked in another way or not at all: fake players, Bedrock players, other client versions. */
 final class Exempt {
 	private Exempt() {
 	}

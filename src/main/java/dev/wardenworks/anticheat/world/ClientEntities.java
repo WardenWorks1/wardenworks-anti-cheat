@@ -51,6 +51,9 @@ public final class ClientEntities {
 		final ArrayList<Pos> positions = new ArrayList<>(4);
 		/** Spots from before those that it only left a few ticks ago, oldest first. */
 		final ArrayList<Pos> left = new ArrayList<>(4);
+		/** Where a client more than maxPing behind may still have it: {min x, y, z, max x, y, z}. Until it has the spot after those. */
+		double @Nullable [] late;
+		@Nullable Pos lateAfter;
 		/** Removal sent with this stamp, or -1. */
 		int removedStamp = -1;
 		/** Stamp of its spawn: the client can't have it before the ping just before that is answered. */
@@ -186,6 +189,7 @@ public final class ClientEntities {
 		// keeps the list short for mobs nobody looks at
 		if (t.positions.size() > 12) prune(t, p.sentNanos);
 		if (t.positions.size() > 64) {
+			late(t, t.positions.get(0), t.positions.get(1));
 			t.positions.remove(0);
 			t.left.clear();
 			t.boundsOk = false;
@@ -451,9 +455,11 @@ public final class ClientEntities {
 		if (keepFrom > 0) {
 			for (int i = 0; i < keepFrom; i++) {
 				// it went on to the next spot when the client got that one
-				long next = t.positions.get(i + 1).confirmedTick;
+				Pos after = t.positions.get(i + 1);
+				long next = after.confirmedTick;
 				if (next >= 0 && tick - next < TRAIL_TICKS) t.left.add(t.positions.get(i));
 				else t.left.clear();
+				late(t, t.positions.get(i), after);
 			}
 			t.positions.subList(0, keepFrom).clear();
 			t.boundsOk = false;
@@ -463,6 +469,41 @@ public final class ClientEntities {
 			if (next >= 0 && tick - next < TRAIL_TICKS) break;
 			t.left.remove(0);
 		}
+	}
+
+	/** This spot is too old to count. The client may still have it there if it's that far behind. */
+	private void late(Tracked t, Pos p, Pos after) {
+		if (movedOn(after)) return;
+		double[] l = late(t);
+		t.late = l == null ? new double[] {p.x, p.y, p.z, p.x, p.y, p.z}
+				: new double[] {Math.min(l[0], p.x), Math.min(l[1], p.y), Math.min(l[2], p.z), Math.max(l[3], p.x), Math.max(l[4], p.y), Math.max(l[5], p.z)};
+		t.lateAfter = after;
+	}
+
+	private double @Nullable [] late(Tracked t) {
+		if (t.late != null && movedOn(t.lateAfter)) t.late = null;
+		return t.late;
+	}
+
+	/** The client surely has it there by now, or somewhere newer. */
+	private boolean movedOn(Pos p) {
+		return p.confirmedTick >= 0 ? ac.clientTicks - p.confirmedTick >= SETTLE_TICKS : ac.lag.has(p.stamp);
+	}
+
+	/**
+	 * Where a client that's seconds behind may still have it. Null for one that keeps up. A hit there is no cheat, but it
+	 * comes too late to count.
+	 */
+	public @Nullable AABB lateBox(net.minecraft.world.entity.Entity e) {
+		var root = e.getRootVehicle();
+		Tracked t = map.get(root.getId());
+		if (t == null || t.positions.isEmpty()) return null;
+		prune(t);
+		double[] l = late(t);
+		if (l == null) return null;
+		Vec3 seat = e.position().subtract(root.position());
+		double w = Math.max(e.getBbWidth(), t.width) / 2 + Math.sqrt(seat.x * seat.x + seat.z * seat.z), h = Math.max(e.getBbHeight(), t.height);
+		return new AABB(l[0] - w, l[1] + Math.min(0, seat.y), l[2] - w, l[3] + w, l[4] + h + Math.max(0, seat.y), l[5] + w);
 	}
 
 	/**

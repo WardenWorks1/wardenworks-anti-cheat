@@ -56,6 +56,8 @@ public final class BedrockMoves {
 		public java.util.Collection<Push> pushes = java.util.List.of();
 		/** Took longer than we count. */
 		public boolean gaps;
+		/** It got put there and hadn't moved since: for some of those ticks it may have hung there, waiting for the world. */
+		public boolean hung;
 	}
 
 	public static final double NOTHING = -1000;
@@ -151,6 +153,12 @@ public final class BedrockMoves {
 
 	/** How much more sideways speed a tick in the air gives. */
 	static final double AIR = 0.026;
+	/**
+	 * What a mob or a player running into it adds sideways in a tick at most (0.05, players do it twice). We may not know
+	 * about one of those (it's somewhere else on its screen), so then it goes on with that speed. But only this much in all,
+	 * and this much of that comes back in a tick.
+	 */
+	static final double PUSH = 0.1, PUSHES = 0.15, PUSH_BACK = 0.002;
 	/** Past what it can fall by this much, added up: that's a cheat. */
 	static final double DOWN_MAX = 0.8;
 
@@ -174,6 +182,14 @@ public final class BedrockMoves {
 	/** The least that "up" may be. Not the same after a few ticks in one step, or next to ground it may have landed on. */
 	private double upLeast;
 	private double over, fast, down;
+	/** What's left of {@link #PUSHES}. */
+	private double unseen = PUSHES;
+	/**
+	 * The last step was right above the ground and went farther than the air lets it. That's a step on the ground, and the
+	 * ground slows it down again. Or it was in the air all along and something bumped into it: then this is the speed it
+	 * kept, and how much of a push we didn't see that takes. 0 when only one of them fits.
+	 */
+	private double other, bumpBy;
 	/** Just put somewhere, or a few ticks in one step: we don't know exactly how fast it falls. */
 	private boolean fresh = true;
 	/** How fast it fell lately, that's what slime gives back, and how many ticks ago that was. */
@@ -188,7 +204,7 @@ public final class BedrockMoves {
 	public double by;
 
 	/** The same numbers from before the last step, to work that one out again. */
-	private final double[] kept = new double[8];
+	private final double[] kept = new double[11];
 	private boolean keptFresh, keptStood;
 
 	public void keep(java.util.Collection<Push> pushes) {
@@ -201,6 +217,9 @@ public final class BedrockMoves {
 		kept[5] = down;
 		kept[6] = drop;
 		kept[7] = dropAge;
+		kept[8] = unseen;
+		kept[9] = other;
+		kept[10] = bumpBy;
 		keptFresh = fresh;
 		keptStood = stood;
 	}
@@ -216,8 +235,28 @@ public final class BedrockMoves {
 		down = kept[5];
 		drop = kept[6];
 		dropAge = (int) kept[7];
+		unseen = kept[8];
+		other = kept[9];
+		bumpBy = kept[10];
 		fresh = keptFresh;
 		stood = keptStood;
+	}
+
+	/** Goes on from where that one is. */
+	public void take(BedrockMoves m) {
+		up = m.up;
+		upLeast = m.upLeast;
+		side = m.side;
+		over = m.over;
+		fast = m.fast;
+		down = m.down;
+		unseen = m.unseen;
+		other = m.other;
+		bumpBy = m.bumpBy;
+		drop = m.drop;
+		dropAge = m.dropAge;
+		fresh = m.fresh;
+		stood = m.stood;
 	}
 
 	/** Put somewhere (a teleport): it starts there with this speed. */
@@ -225,6 +264,7 @@ public final class BedrockMoves {
 		this.up = up;
 		upLeast = Math.min(up, 0);
 		this.side = side;
+		other = bumpBy = 0;
 		over = fast = down = 0;
 		drop = Math.max(0, -up);
 		dropAge = 0;
@@ -244,7 +284,7 @@ public final class BedrockMoves {
 
 	/** It stands still. */
 	public void rest() {
-		up = upLeast = side = down = 0;
+		up = upLeast = side = down = other = bumpBy = 0;
 		over = Math.max(0, over - 0.1);
 		fast = Math.max(0, fast - 0.01);
 		if (++dropAge > 12) drop = 0;
@@ -316,7 +356,15 @@ public final class BedrockMoves {
 
 	/** The farthest up it gets in n ticks after one at this speed, with everything around it that helps. */
 	private double highest(double v, int n, Step s) {
-		boolean near = near(s);
+		if (s.hung && n > 1) {
+			double one = highest(v, 1, s, near(s)), go = goes, all = highest(v, n, s, near(s));
+			goes = Math.max(goes, go);
+			return Math.max(all, one);
+		}
+		return highest(v, n, s, near(s));
+	}
+
+	private double highest(double v, int n, Step s, boolean near) {
 		double sum = 0;
 		for (int i = 0; i < n; i++) {
 			double was = v;
@@ -369,7 +417,7 @@ public final class BedrockMoves {
 			by = over;
 			return near ? "Step" : s.fluid ? "Swim" : "Climb";
 		}
-		double most = rise(before, n, s), room = upRoom * n + s.room;
+		double most = s.hung ? Math.max(rise(before, n, s), rise(before, 1, s)) : rise(before, n, s), room = upRoom * n + s.room;
 		if (s.y > most + room) {
 			double p = pushedUp(before, n, s) + 0.1;
 			if (p > most) {
@@ -425,7 +473,13 @@ public final class BedrockMoves {
 		boolean near = near(s);
 		// what a step on the ground adds: a lot on normal ground, little on ice
 		double push = near || s.odd && !s.fluid ? s.speed * 0.216 / (s.slipMin * s.slipMin * s.slipMin) : 0;
-		boolean jumped = n > 1 || s.y > s.hop || s.ceiling && s.y > 0;
+		boolean jumped = n > 1 || s.y > s.hop || s.ceiling && s.y > 0, known = addSide > 0 || !Double.isNaN(setSide);
+		// it's still going too fast for one the ground slowed down: so it was in the air, and got bumped
+		if (n == 1 && !known && bumpBy > 0 && bumpBy <= unseen && m > Math.max(loose(side, s), push > 0 ? side + push + (jumped ? s.leap : 0) : 0) + room) {
+			unseen -= bumpBy;
+			side = other;
+			bumpBy = 0;
+		}
 		double v = side, sum = 0, loose = 0, last = 0;
 		for (int i = 0; i < n; i++) {
 			// (a jump out of shallow water goes sideways too, and then it's the water that slows it down)
@@ -439,7 +493,7 @@ public final class BedrockMoves {
 		double keeps = s.fluid ? Math.max(0.91, s.drag) : 0.91;
 		double most = sum;
 		boolean byPush = false;
-		if (m > most + room * n && (addSide > 0 || !Double.isNaN(setSide))) {
+		if (m > most + room * n && known) {
 			double p = Math.max(side, Double.isNaN(setSide) ? 0 : setSide) + addSide + push + s.leap, all = p;
 			for (int i = 1; i < n; i++) all += p = p * keeps + push;
 			if (all > most) {
@@ -449,17 +503,38 @@ public final class BedrockMoves {
 			}
 		}
 		double past = m - most - room * n;
+		unseen = Math.min(PUSHES, unseen + PUSH_BACK * n);
+		// With no ground there a little too much is some push we didn't see, and that goes on like any other speed. (A sheep it
+		// ran into took it 0.008 farther in one tick of a jump, and then every tick after that looked 0.15 too far.) Once
+		// that's used up it goes on with the most it may have had.
+		boolean bumped = past > 0 && push == 0 && !byPush && (n > 1 || past <= PUSH);
+		double bump = bumped ? Math.min(Math.min(past, PUSH * n), unseen) : 0;
+		unseen -= bump;
 		// (it may have turned around in between, so the last of those can be longer than all of them together)
-		if (n > 1) side = Math.min(m + (byPush ? side * (n - 1) : sum - last), byPush ? most : last) * keeps;
-		// only a tick on the ground explains it: then the ground slowed it down after
-		else {
+		if (n > 1) {
+			side = (Math.min(m + (byPush ? side * (n - 1) : sum - last), byPush ? most : last) + bump) * keeps;
+			other = bumpBy = 0;
+		} else {
 			// (a boat on ice slides on longer than one in the air)
-			double ground = 0.91 * Math.max(0.6, s.slipMax);
-			side = m * (!byPush && m > loose + room ? ground : near ? Math.max(keeps, ground) : keeps);
+			double ground = 0.91 * Math.max(0.6, s.slipMax), slides = near ? Math.max(keeps, ground) : keeps;
+			// only a tick on the ground explains more than that: then the ground slowed it down after
+			boolean walks = !byPush && !bumped && m > loose + room;
+			// (or something bumped it now, or in one of the ticks right before this one)
+			double now = m - loose - room, before = bumpBy > 0 ? Math.max(0, m - loose(other, s) - room) : 1;
+			double least = Math.min(now <= PUSH ? now : 1, before <= PUSH ? bumpBy + before : 1);
+			boolean both = walks && push > 0 && !known && least <= unseen;
+			other = both ? m * slides : 0;
+			bumpBy = both ? least : 0;
+			side = bumped ? (loose + room + bump) * slides : m * (walks ? ground : slides);
 		}
 		fast = past > 0 ? fast + past : Math.max(0, fast - 0.01);
 		if (fast <= sideMax) return null;
 		by = fast;
 		return past > 1.5 ? "Teleport" : "Speed";
+	}
+
+	/** The farthest it gets in a tick in the air or in water, with this much speed left. */
+	private static double loose(double v, Step s) {
+		return v + Math.max(s.air, s.fluid ? s.swim : 0);
 	}
 }

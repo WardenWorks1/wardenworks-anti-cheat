@@ -186,13 +186,15 @@ public final class AcPlayer {
 	private final long joinedAt = System.currentTimeMillis();
 	/** Why this player isn't checked at all (a fake player), or null. */
 	public final @Nullable String skipReason;
-	/** The checks for a Bedrock player or Java on another version, null for everyone else. The exact ones don't count for them. */
+	/** The checks for a Bedrock player or Java on another version, null for everyone else. Few of the exact ones count for them (see {@link #counts}). */
 	public final @Nullable Bedrock bed;
 	/** For everyone else: watches how they move while the exact check has to wait. */
 	public final Guard guard = new Guard(this);
 	/** A fake player (Carpet bot and such): no real client, nothing to check or ping. */
 	public final boolean fake;
 	private long pongFlaggedAt;
+	/** Server ticks in a row it played on without an answer to a ping from half a minute ago. */
+	private int unanswered;
 
 	/** Our hook in this player's network pipeline, or null for a fake player with no real connection. */
 	public final @Nullable dev.wardenworks.anticheat.platform.NetHandler handler;
@@ -211,6 +213,7 @@ public final class AcPlayer {
 		skipReason = Exempt.whyNotChecked(p);
 		int other = skipReason != null ? -1 : Exempt.otherClient(p);
 		bed = other < 0 ? null : new Bedrock(this, other);
+		net.answers = bed == null || bed.answers();
 		fake = p.getClass() != ServerPlayer.class;
 	}
 
@@ -226,6 +229,11 @@ public final class AcPlayer {
 		return conn.player.getUUID();
 	}
 
+	/** The address it plays from, null when there's none. */
+	@Nullable Object address() {
+		return handler != null && handler.conn.getRemoteAddress() instanceof java.net.InetSocketAddress a ? a.getAddress() : null;
+	}
+
 	void joined() {
 		LogFile.write(name() + " joined" + (skipReason != null ? " (not checked: " + skipReason + ")" : bed == null ? "" : (bed.wanted() ? " (" : " (not checked: ") + bed.who() + ")") + " " + Exempt.clientInfo(this));
 	}
@@ -239,7 +247,7 @@ public final class AcPlayer {
 		movement.left();
 	}
 
-	/** The exact checks don't count right now: bypass permission, fake player, Bedrock, other version or a disabled world. */
+	/** The exact checks don't all count right now: bypass permission, fake player, Bedrock, other version or a disabled world. */
 	public boolean exempt() {
 		return skipReason != null || bed != null || spared();
 	}
@@ -259,6 +267,17 @@ public final class AcPlayer {
 
 	public boolean on(Check c) {
 		return AntiCheat.config.enabled && AntiCheat.config.on(c.id) && !exempt();
+	}
+
+	/** Does a flag like this count for this player right now? For Bedrock and other versions only what's as sure there. */
+	public boolean counts(Check c, String type) {
+		if (skipReason != null) return false;
+		return bed == null ? !spared() : (bed.flagging() || bed.exact(c, type)) && bed.on();
+	}
+
+	/** Java on another version than the server, this one or newer (protocol number). */
+	public boolean plays(int version) {
+		return bed != null && bed.plays(version);
 	}
 
 	// ------------------------------------------------------------ violations
@@ -426,13 +445,14 @@ public final class AcPlayer {
 		world.endServerTick();
 		lag.endServerTick();
 		long waiting = lag.oldestWaitingMs();
-		// A client that keeps playing but won't answer pings is holding them back on purpose.
+		// A client that keeps playing but won't answer pings is holding them back on purpose. (One whose game froze for that
+		// long ends the tick it was in first, and all its answers come right after that.)
 		long now = System.currentTimeMillis();
-		if (waiting > 30_000 && System.nanoTime() - lastTickEndNanos < 2_000_000_000L && now - pongFlaggedAt > 30_000) {
+		unanswered = waiting > 30_000 && System.nanoTime() - lastTickEndNanos < 2_000_000_000L ? unanswered + 1 : 0;
+		if (unanswered >= 100 && now - pongFlaggedAt > 30_000) {
 			pongFlaggedAt = now;
 			String why = "no answer to a ping for " + waiting / 1000 + " s while still playing";
-			if (bed == null) flag(Check.PONG, "Ping Spoof", 1, why);
-			else if (bed.tells()) bed.flagged(Check.PONG, "Ping Spoof", why);
+			if (bed == null || bed.tells()) flag(Check.PONG, "Ping Spoof", 1, why);
 		}
 		movement.endServerTick();
 		Replay.tick(this);
@@ -458,7 +478,8 @@ public final class AcPlayer {
 		Vec3 at = movement.lastSpot();
 		boolean still = at != null && tickSpot != null && at.distanceToSqr(tickSpot) < 1.0E-8 && !movement.riding();
 		tickSpot = at;
-		timer.tickEnd(arrivedNanos, still && group.acted == null && group.used == null && group.attackTarget == -1 && !group.clicked && !blocks.digging());
+		boolean idle = still && group.acted == null && group.used == null && group.attackTarget == -1 && !group.clicked && !blocks.digging();
+		timer.tickEnd(arrivedNanos, idle);
 		blocks.tickEnd();
 		combat.tickEnd();
 		pvp.tickEnd();
@@ -468,10 +489,18 @@ public final class AcPlayer {
 			note(using ? "server started using " + conn.player.getUseItem().getItem() + " (" + conn.player.getUseItemRemainingTicks() + " ticks left)" : "server stopped using");
 		}
 		movement.vehicleTick();
-		if (bed != null) bed.tickEnd(arrivedNanos);
+		if (bed != null) bed.tickEnd(arrivedNanos, idle);
 		else guard.tickEnd(arrivedNanos);
 		clientTicks++;
 		group.reset();
+	}
+
+	/** Java before 1.21.2 did the first thing of a new tick (the ends of its ticks are made up by ViaVersion, and don't fit). */
+	public void newTick() {
+		int moves = group.moves;
+		group.reset();
+		group.moves = moves;
+		pvp.tickEnd();
 	}
 
 	private boolean notedUsing;
@@ -537,7 +566,7 @@ public final class AcPlayer {
 	 * order). True to drop it.
 	 */
 	public boolean wrongOrder(String type, String what) {
-		if (mightBeSpectator()) return false;
+		if (mightBeSpectator() || bed != null && !bed.oneTick()) return false;
 		return flag(Check.ORDER, type, 1, what);
 	}
 
@@ -564,7 +593,7 @@ public final class AcPlayer {
 	}
 
 	public boolean outOfOrder(String type, String what) {
-		if (!group.late || conn.player.isPassenger() || movement.riding()) return false;
+		if (!group.late || bed != null && !bed.tells() || conn.player.isPassenger() || movement.riding()) return false;
 		return flag(Check.ORDER, type, 1, what + " after movement in the same tick");
 	}
 
@@ -581,6 +610,7 @@ public final class AcPlayer {
 		if (carried && sprintKnown && !start && !clientSprinting) return movement.sprintCommand(false);
 		if (sprintKnown && clientSprinting == start) {
 			clientSprinting = start;
+			if (bed != null) return false;
 			// (Arrow Damage starts a sprint on every shot, standing still)
 			if (start) return flag(Check.BADPACKETS, shootsArrows(conn.player) ? "Arrow Damage" : "Sprint Spam", 1, "start sprinting twice in a row");
 			// a stop with no start: it sprinted without telling us, like anti hunger does to skip the hunger cost

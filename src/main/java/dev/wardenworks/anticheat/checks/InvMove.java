@@ -201,6 +201,11 @@ public final class InvMove {
 		turnStamp = ac.lag.stamp();
 	}
 
+	/** A movement packet got turned down: from here we don't know which way it looked. */
+	public void missed() {
+		rotationKnown = false;
+	}
+
 	/** A movement packet (echo: the answer to a teleport or rotation we sent). */
 	public void moved(net.minecraft.network.protocol.game.ServerboundMovePlayerPacket p, boolean echo) {
 		if (!p.hasRotation()) return;

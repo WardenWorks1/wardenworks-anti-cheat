@@ -7,6 +7,9 @@ import dev.wardenworks.anticheat.core.Flags;
 import dev.wardenworks.anticheat.platform.GeyserLink;
 import dev.wardenworks.anticheat.platform.Priv;
 import dev.wardenworks.anticheat.platform.V;
+import dev.wardenworks.anticheat.sim.BedrockMoves;
+import dev.wardenworks.anticheat.sim.Bursts;
+import dev.wardenworks.anticheat.sim.TickClock;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -20,10 +23,14 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.ServerboundPongPacket;
 import net.minecraft.network.protocol.game.ServerboundContainerClickPacket;
+import net.minecraft.network.protocol.game.ServerboundInteractPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
+import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
 import net.minecraft.server.level.ServerLevel;
@@ -36,6 +43,7 @@ import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -47,9 +55,12 @@ import org.jetbrains.annotations.Nullable;
  * and do the same about them: set back, refuse the hit or block, flag.
  * <p>
  * Geyser makes up the Java packets of a Bedrock player, so their order says nothing about the player, and Bedrock moves,
- * reaches and shapes some blocks a little different. ViaVersion changes packets around too, and no two versions are quite
- * the same. A cheat can only change what gets passed on, though: where the player is, when, where it looks and what it hits,
- * places and breaks. That's what gets checked here, with room for the differences.
+ * reaches and shapes some blocks a little different. No two versions of Java are quite the same there either. A cheat can only
+ * change what gets passed on, though: where the player is, when, where it looks and what it hits, places and breaks. That's
+ * what gets checked here, with room for the differences.
+ * <p>
+ * What a Java player does gets passed on by ViaVersion in the same order, so the exact checks for what can't all happen in
+ * one tick (auto crystal, anchor macros and the like) count for them too: see {@link #exact}.
  */
 public final class Bedrock extends Loose {
 	/** Longer than this without an answer from Geyser about the ping: assume this much (ms). */
@@ -61,8 +72,13 @@ public final class Bedrock extends Loose {
 	private final boolean java;
 	/** Its game says when a tick is over (Java 1.21.2 and up, and Geyser does too). For older ones ViaVersion makes that up. */
 	private final boolean ticksItself;
-	/** On while we flag something ourselves. Flags from the exact checks don't count for this player. */
+	/** On while we flag something ourselves. Most flags from the exact checks don't count for this player. */
 	private boolean flagging;
+	/** For Java from 1.9 to 1.21.1: which of its clicks came from one tick. */
+	private final Bursts bursts = new Bursts();
+	private final boolean sorts;
+	/** The tick it last got a new world at (or joined). */
+	private long worldTick;
 
 	private int ping = -1;
 	private String input = "";
@@ -79,6 +95,8 @@ public final class Bedrock extends Loose {
 	private int tickN = 1;
 	/** Waiting for the first spot after a teleport. */
 	private long holdUntil = 100;
+	/** It got put somewhere and didn't move since, now and when this tick started. */
+	private boolean hung = true, hungThen;
 	/** Nothing gets checked about how it moves before this tick. */
 	private long graceUntil;
 	private float lastYaw, lastPitch;
@@ -94,7 +112,10 @@ public final class Bedrock extends Loose {
 		this.protocol = protocol;
 		java = protocol > 0;
 		ticksItself = !java || protocol >= 768;
+		sorts = protocol >= 107 && !ticksItself;
 		otherBlocks = java && protocol < SharedConstants.getProtocolVersion();
+		// a phone that was gone for a moment doesn't get to make up for more than 5 seconds
+		clock = new TickClock(ticksItself ? 250_000_000L : 400_000_000L, ticksItself || answers() ? 5_000_000_000L : 1_500_000_000L, 100, false, System.nanoTime());
 	}
 
 	// ------------------------------------------------------------ what we know about its connection
@@ -125,7 +146,7 @@ public final class Bedrock extends Loose {
 
 	/** Java since 1.17 answers our pings itself. Before that ViaVersion does it, and for Bedrock it's Geyser. */
 	@Override
-	protected boolean answers() {
+	public boolean answers() {
 		return protocol >= 755;
 	}
 
@@ -135,10 +156,90 @@ public final class Bedrock extends Loose {
 		return java && ticksItself && answers();
 	}
 
+	/** It's Java on this version or a newer one (protocol number). */
+	public boolean plays(int version) {
+		return protocol >= version;
+	}
+
+	/** It's loading a new world, or only just did. */
+	public boolean newWorld() {
+		return ticks - worldTick < 100;
+	}
+
+	/** What the exact checks say about one tick that's as sure on every version (the movements in a tick, see AcPlayer.extraMoveName). */
+	private static final Set<String> SURE = Set.of("Mace Damage", "Arrow Damage", "No Fall", "Criticals", "Step", "Extra Move", "Bad Slot");
+
+	/**
+	 * Does this flag of the exact checks count for it too? A tick works the same in every version of Java since 1.9: the keys
+	 * in the same order, one thing to aim at, then one movement. What has to fit to a hair doesn't: how it moves, how far it
+	 * reaches, where it looks and how fast it digs.
+	 */
+	public boolean exact(Check c, String type) {
+		return switch (c) {
+			case ORDER -> tells() || sorts;
+			case GHOST, PONG -> answers();
+			case MULTI, NUKER, SWING, INVENTORY, TIMER -> tells();
+			case BUSY -> tells() && usesTheSame();
+			case BREAK -> (tells() || sorts) && type.equals("Instant Rebreak");
+			// (an older one may not know the menu, so it never opened)
+			case BADPACKETS -> tells() && (type.equals("Action In Menu") ? !otherBlocks : SURE.contains(type));
+			default -> false;
+		};
+	}
+
+	/**
+	 * It did two things that no tick has both of. Did they come from one? Java before 1.21.2 doesn't say when a tick is over,
+	 * so there it takes a few of them.
+	 */
+	public boolean oneTick() {
+		return tells() || sorts && bursts.odd();
+	}
+
+	/** It hit a crystal in the middle of reading the packets that brought it. See {@link Bursts#inside}. */
+	boolean inside(long apart) {
+		return bursts.inside(apart);
+	}
+
+	/** What it's using takes as long and works the same on its version. */
+	private boolean usesTheSame() {
+		ItemStack s = ac.player().getUseItem();
+		return s.is(Items.SHIELD) || s.is(Items.BOW) || s.is(Items.CROSSBOW) || s.is(Items.TRIDENT) || s.is(Items.GOLDEN_APPLE)
+				|| s.is(Items.ENCHANTED_GOLDEN_APPLE) || s.is(Items.POTION) || !otherBlocks && s.getItem().components().has(DataComponents.CONSUMABLE);
+	}
+
+	/**
+	 * How much faster than we think it may dig that block again: a version can have a block a bit different. 0 when it may
+	 * be quite another block there, what an older version doesn't know looks like something else to it.
+	 */
+	double digRoom(BlockState s) {
+		boolean known = s.is(Blocks.OBSIDIAN) || s.is(Blocks.ENDER_CHEST) || protocol >= 735 && (s.is(Blocks.CRYING_OBSIDIAN)
+				|| s.is(Blocks.RESPAWN_ANCHOR) || s.is(Blocks.ANCIENT_DEBRIS) || s.is(Blocks.NETHERITE_BLOCK));
+		return otherBlocks && !known ? 0 : tells() ? 1.6 : 2.5;
+	}
+
+	/** Sorts what it does into ticks. */
+	private void sort(Packet<?> packet) {
+		if (packet instanceof ServerboundMovePlayerPacket || packet instanceof ServerboundMoveVehiclePacket || answers() && packet instanceof ServerboundPongPacket) {
+			bursts.over();
+		} else if (packet instanceof ServerboundInteractPacket || Combat.isAttack(packet) || packet instanceof ServerboundUseItemOnPacket
+				|| packet instanceof ServerboundUseItemPacket || packet instanceof ServerboundPlayerActionPacket || packet instanceof ServerboundSetCarriedItemPacket) {
+			if (bursts.act(ac.net.at, ac.net.hung)) ac.newTick();
+		}
+	}
+
 	/** Bedrock swims a bit different. */
 	@Override
 	protected double swimsUp() {
 		return java ? 0.45 : 0.6;
+	}
+
+	/**
+	 * After a new world or a reconnect Geyser sometimes has a phone take the speed of a sprint for its speed when it walks, and
+	 * then that adds its own sprint on top (GeyserMC/Geyser issue 6903). It runs 1.3 times as fast then, all by itself.
+	 */
+	@Override
+	protected double runs() {
+		return java ? 1 : 1.3 * 0.98;
 	}
 
 	@Override
@@ -191,8 +292,7 @@ public final class Bedrock extends Loose {
 	@Override
 	public void answered(long sent) {
 		super.answered(sent);
-		// (after its game froze it catches up on 10 ticks at most)
-		if (answers() && clock != 0) clock = Math.max(clock, sent - 500_000_000L);
+		if (answers()) clock.answered(sent);
 	}
 
 	/** End of a server tick. A client that sends no ticks (loading in) still gets its answers counted, later. */
@@ -248,6 +348,7 @@ public final class Bedrock extends Loose {
 			pos = null;
 			return false;
 		}
+		if (sorts) sort(packet);
 		return switch (packet) {
 			case ServerboundMovePlayerPacket p -> move(p);
 			case ServerboundPlayerActionPacket p -> action(p);
@@ -295,12 +396,22 @@ public final class Bedrock extends Loose {
 	private boolean move(ServerboundMovePlayerPacket p) {
 		// An older client says the same spot again when it uses an item, and now and then for no reason: that's no tick.
 		boolean spot = p.hasPosition() && (ticksItself || pos == null || pos.distanceToSqr(p.getX(0), p.getY(0), p.getZ(0)) > 1e-8);
-		if (movedNow && !endsSeen && spot) endTick(System.nanoTime());
+		if (movedNow && !endsSeen && spot) endTick(System.nanoTime(), false);
 		yaw = p.getYRot(yaw);
 		pitch = p.getXRot(pitch);
-		// vanilla ignores these too
-		if (ac.awaitingTeleport()) return false;
 		ServerPlayer pl = ac.player();
+		// vanilla ignores these too
+		if (ac.awaitingTeleport()) {
+			if (!java && p.hasPosition()) goesAhead(pl, new Vec3(p.getX(0), p.getY(0), p.getZ(0)));
+			return false;
+		}
+		Vec3 echo = tookAt;
+		tookAt = null;
+		if (spot && ahead != null) {
+			Vec3 at = new Vec3(p.getX(0), p.getY(0), p.getZ(0));
+			if (echo != null && echo.distanceToSqr(at) < 1e-6) return false;
+			goesOn(pl, at);
+		}
 		if (!spot) {
 			if (pos != null && p.isOnGround() && unchecked(pl) == null) claimsGround(p, Vec3.ZERO, look(pl, pos, pos));
 			return false;
@@ -315,6 +426,8 @@ public final class Bedrock extends Loose {
 		movedNow = true;
 		// After a teleport it hangs there until it has the world around it. Geyser says once where it is before that.
 		if (setbackTo != null || pos == null || pos.distanceToSqr(to) > 1e-4) holdUntil = 0;
+		if (!more) hungThen = hung;
+		if (pos == null || pos.distanceToSqr(to) > 1e-4) hung = pos == null;
 		if (pos == null) {
 			moves.reset(0, 0);
 			moves.keep(pushes);
@@ -322,7 +435,7 @@ public final class Bedrock extends Loose {
 			tickN = 1;
 			return false;
 		}
-		if (!ticksItself) time(pl, System.nanoTime());
+		if (!ticksItself) time(pl, ac.net.at != 0 ? ac.net.at : System.nanoTime(), false);
 		if (more) moves.undo(pushes);
 		else {
 			moves.keep(pushes);
@@ -340,6 +453,8 @@ public final class Bedrock extends Loose {
 		hold(s, part.y, more0);
 		fill(pl, s, d, n);
 		step.gaps = skipped;
+		step.hung = hungThen;
+		stuck(s);
 		String type = moves.step(step);
 		knockStep(part, s);
 		if (type != null && cheated(pl, s, d, to, type)) return true;
@@ -361,6 +476,83 @@ public final class Bedrock extends Loose {
 		}
 		go(to);
 		return false;
+	}
+
+	/** When it got into a block, and the last time it was in one. */
+	private long intoTick = -1000, insideTick = -1000;
+
+	/** Bedrock pushes a player out of a block that got put into it all in one tick, whichever way is the shortest. */
+	private void stuck(Around s) {
+		if (java || !s.inside) return;
+		if (ticks - insideTick > 40) intoTick = ticks;
+		insideTick = ticks;
+		// (that happens as soon as it hears about the block)
+		if (ticks - intoTick > delayTicks() + 10) return;
+		step.room += 0.8;
+		step.slack += 0.3;
+	}
+
+	/**
+	 * Geyser tells us a whole round trip late that a phone took a teleport, and passes on what it does until then. The
+	 * server skips all of that, so the first move after it looks like a jump: 0.75 blocks up in one tick, for one that was
+	 * just jumping. So this goes along with it from where the teleport put it. Null while it didn't go anywhere yet.
+	 */
+	private @Nullable Vec3 ahead;
+	private long aheadTick;
+	private final BedrockMoves aheadMoves = new BedrockMoves();
+	/** Where the teleport it just took put it. Its next move says that once more. */
+	private @Nullable Vec3 tookAt;
+
+	private void goesAhead(ServerPlayer pl, Vec3 to) {
+		if (pos == null || unchecked(pl) != null) {
+			ahead = null;
+			return;
+		}
+		// (the first ones can still be from before the teleport, then it starts over)
+		if (ahead != null && follows(pl, ahead, to)) return;
+		ahead = null;
+		aheadTick = ticks;
+		Vec3 put = pl.position();
+		start(aheadMoves, pl, setbackTo != null && setbackTo.distanceToSqr(put) < 1e-4);
+		follows(pl, put, to);
+	}
+
+	/** Could it have gone from there to here since then? If so that's where it is now. */
+	private boolean follows(ServerPlayer pl, Vec3 from, Vec3 to) {
+		int n = Mth.clamp((int) (ticks - aheadTick), 1, 5);
+		aheadMoves.keep(pushes);
+		Around s = look(pl, from, to, n > 1 ? aheadMoves.dip(n, pl.getAttributeValue(Attributes.GRAVITY)) : 0);
+		fill(pl, s, to.subtract(from), n);
+		stuck(s);
+		if (aheadMoves.step(step) != null) {
+			aheadMoves.undo(pushes);
+			return false;
+		}
+		ahead = to;
+		aheadTick = ticks;
+		return true;
+	}
+
+	/** The first move after it took a teleport. That goes on from where it got to in the meantime, or from the teleport. */
+	private void goesOn(ServerPlayer pl, Vec3 to) {
+		Vec3 from = ahead;
+		long since = aheadTick;
+		boolean on = pos != null && unchecked(pl) == null && follows(pl, from, to);
+		ahead = null;
+		if (!on) return;
+		aheadMoves.undo(pushes);
+		moves.take(aheadMoves);
+		pos = tickFrom = from;
+		movedNow = hung = false;
+		quiet = (int) Mth.clamp(ticks - since - 1, 0, 100);
+		holdUntil = 0;
+	}
+
+	/** It starts from where it got put. ours: we put it back there, standing still. */
+	private static void start(BedrockMoves m, ServerPlayer pl, boolean ours) {
+		Vec3 v = pl.getDeltaMovement();
+		if (ours) m.reset(0, 0.2);
+		else m.reset(Math.max(0.42, v.y), Math.max(0.4, Math.hypot(v.x, v.z)));
 	}
 
 	private void go(Vec3 to) {
@@ -434,7 +626,7 @@ public final class Bedrock extends Loose {
 
 	/** It did something it can't. Returns true to drop the move (it got set back). */
 	private boolean cheated(ServerPlayer pl, Around s, Vec3 d, Vec3 to, String type) {
-		if (glider(pl)) return false;
+		if (glider(pl) || told(pl, type, to, d)) return false;
 		// Geyser put it back to where it was a moment ago (they don't agree on a block there), and it starts over
 		if (!java && d.y > 0 && d.y < 2.5 && ticks - pulledTick > 100) {
 			for (Vec3 v : trail) {
@@ -474,8 +666,10 @@ public final class Bedrock extends Loose {
 		walked = 0;
 		landed();
 		forgetGlide();
+		forgetHold();
 		moves.reset(0, 0.2);
 		holdUntil = ticks + (java ? 40 : 100);
+		hung = true;
 		ac.setback(to, Vec3.ZERO, why);
 	}
 
@@ -486,17 +680,27 @@ public final class Bedrock extends Loose {
 		return super.dropElytra(pl);
 	}
 
-	private long waitSince = -1;
+	/** The tick and the time we sent the first teleport it didn't answer yet. */
+	private long waitSince = -1, waitFrom;
 
 	public void teleportSent() {
-		if (waitSince < 0) waitSince = ticks;
+		ahead = tookAt = null;
+		if (waitSince >= 0) return;
+		waitSince = ticks;
+		waitFrom = System.nanoTime();
+	}
+
+	/** It must have that teleport for seconds now and never took it. (Going by the time too: its ticks may all come in at once.) */
+	private boolean ignoresTeleport() {
+		return waitSince >= 0 && ticks - waitSince > delayTicks() + 60 && System.nanoTime() - waitFrom > (delay() + 3000) * 1_000_000L
+				&& (!answers() || ac.teleports.isEmpty() || ac.lag.has(ac.teleports.peek().stamp()));
 	}
 
 	/** The answer to a teleport came back: it's there now. */
 	public void teleported() {
 		if (ac.awaitingTeleport()) return;
 		ServerPlayer pl = ac.player();
-		Vec3 at = pl.position(), v = pl.getDeltaMovement();
+		Vec3 at = pl.position();
 		waitSince = -1;
 		boolean ours = setbackTo != null && setbackTo.distanceToSqr(at) < 1e-4;
 		pos = tickFrom = at;
@@ -505,25 +709,26 @@ public final class Bedrock extends Loose {
 		movedNow = false;
 		trail.clear();
 		forgetGlide();
+		forgetHold();
 		// (Java goes on right away)
 		holdUntil = ticks + (java ? 15 : 100);
-		if (ours) {
-			moves.reset(0, 0.2);
-			return;
-		}
+		hung = true;
+		tookAt = at;
+		start(moves, pl, ours);
+		if (ours) return;
 		safe = setbackTo = null;
 		forgetAnchor();
 		fell = 0;
 		knock = null;
 		walked = 0;
-		moves.reset(Math.max(0.42, v.y), Math.max(0.4, Math.hypot(v.x, v.z)));
 	}
 
 	/** New world or respawn. */
 	public void respawned() {
-		pos = tickFrom = before = safe = setbackTo = null;
+		pos = tickFrom = before = safe = setbackTo = ahead = tookAt = null;
 		forgetAnchor();
 		forgetGlide();
+		forgetHold();
 		trail.clear();
 		pushes.clear();
 		placed.clear();
@@ -531,7 +736,9 @@ public final class Bedrock extends Loose {
 		fell = 0;
 		quiet = walked = 0;
 		waitSince = -1;
+		hung = true;
 		claimTick = -1;
+		worldTick = ticks;
 		graceUntil = ticks + (java ? 5 : delayTicks() + 20);
 	}
 
@@ -600,7 +807,7 @@ public final class Bedrock extends Loose {
 		swimTicks += n;
 		swimDist += Math.hypot(d.x, d.z);
 		if (swimTicks < 20) return false;
-		double avg = swimDist / swimTicks, most = 0.55 * Math.max(1, step.speed / 0.13);
+		double avg = swimDist / swimTicks, most = 0.55 * Math.max(1, sprint / 0.13);
 		swimTicks = 0;
 		swimDist = 0;
 		if (avg <= most) return false;
@@ -720,7 +927,7 @@ public final class Bedrock extends Loose {
 		eatTicks += n;
 		eatDist += Math.hypot(d.x, d.z);
 		if (eatTicks < 12) return;
-		double avg = eatDist / eatTicks, most = 0.17 * Math.max(1, step.speed / 0.13);
+		double avg = eatDist / eatTicks, most = 0.17 * Math.max(1, sprint / 0.13);
 		eatTicks = 0;
 		eatDist = 0;
 		if (avg <= most) return;
@@ -758,21 +965,28 @@ public final class Bedrock extends Loose {
 
 	// ------------------------------------------------------------ every client tick
 
-	private long clock, lastArrival, badTimer;
+	/** Its ticks against the time. One that says when a tick is over and answers our pings has the exact one (see Timer). */
+	private final TickClock clock;
+	private long lastArrival;
 
-	public void tickEnd(long arrival) {
+	/** idle: it stayed where it was and did nothing. */
+	public void tickEnd(long arrival, boolean idle) {
 		endsSeen = true;
-		endTick(arrival);
+		endTick(arrival, idle);
 	}
 
-	private void endTick(long arrival) {
+	private void endTick(long arrival, boolean idle) {
 		ServerPlayer pl = ac.player();
-		// Real lag brings its ticks later all at once, lost ones get forgotten.
-		if (ticksItself && lastArrival != 0) behind = (long) (Math.max(0, behind + arrival - lastArrival - 50_000_000L) * 0.97);
+		// Real lag brings its ticks later all at once, lost ones get forgotten. (By the time, not by the ticks: a whole pile
+		// of them comes in at once.)
+		if (ticksItself && lastArrival != 0) {
+			long since = arrival - lastArrival;
+			behind = (long) (Math.max(0, behind + since - 50_000_000L) * (1 - 0.03 * Math.min(1, since / 5e7)));
+		}
 		while (!pongs.isEmpty() && pongs.peek()[2] + behind <= arrival) answer(pongs.poll());
 		ticks++;
 		if (!on()) {
-			clock = 0;
+			clock.restart();
 			lastArrival = arrival;
 			tickSeen(arrival);
 			aims.clear();
@@ -782,7 +996,7 @@ public final class Bedrock extends Loose {
 			movedNow = false;
 			return;
 		}
-		if (ticksItself) time(pl, arrival);
+		if (ticksItself) time(pl, arrival, idle);
 		if (!movedNow) {
 			quiet++;
 			still(pl);
@@ -807,8 +1021,8 @@ public final class Bedrock extends Loose {
 	}
 
 	/** One tick of its game came in. For Java before 1.21.2 only its moves tell that, ViaVersion makes up the rest. */
-	private void time(ServerPlayer pl, long arrival) {
-		timer(pl, arrival);
+	private void time(ServerPlayer pl, long arrival, boolean idle) {
+		if (!tells()) timer(pl, arrival, idle);
 		if (holdsBack(pl, arrival, up(pl))) down(pl);
 		lastArrival = arrival;
 	}
@@ -830,35 +1044,26 @@ public final class Bedrock extends Loose {
 			if (quiet >= 16 && flag(Check.FLY, "Elytra Fly", 1, "stopped in mid-air with an elytra for " + quiet + " ticks")) dropElytra(pl);
 			return;
 		}
-		if (flag(Check.FLY, "Hover", 1, "hung in the air for " + quiet + " ticks")) back(pl, "fly");
+		if (!told(pl, "Hover", pos, Vec3.ZERO) && flag(Check.FLY, "Hover", 1, "hung in the air for " + quiet + " ticks")) back(pl, "fly");
 	}
 
 	/** It ran more ticks than time went by. */
-	private void timer(ServerPlayer pl, long arrival) {
-		if (clock == 0 || ticks < 100 || !normalRate(pl)) {
-			// learns the earliest its ticks come in
-			clock = clock == 0 ? arrival : Math.min(clock + 50_000_000L, arrival);
-			return;
-		}
-		clock += 50_000_000L;
-		// a phone that was gone for a moment doesn't get to make up for more than this
-		long bank = ticksItself || answers() ? 5_000_000_000L : 1_500_000_000L;
-		if (arrival - clock > bank) clock = arrival - bank;
-		// (and what it didn't make up for in a while is gone)
-		if (arrival - clock > 100_000_000L) clock += (arrival - clock) / 200;
-		long ahead = clock - arrival;
-		if (ahead > (ticksItself ? 250_000_000L : 400_000_000L)) {
-			clock = arrival + 150_000_000L;
-			boolean again = ticks - badTimer < 200;
-			badTimer = ticks;
-			if (!again || pos == null || ac.awaitingTeleport() || unchecked(pl) != null) return;
-			if (flag(Check.TIMER, "Timer", 1, f("ran %d ms ahead", ahead / 1_000_000L)) && AntiCheat.config.setbacks) {
-				Vec3 to = trail.size() < 6 ? pos : trail.stream().skip(trail.size() - 6).findFirst().orElse(pos);
-				put(free(pl, to) ? to : pos, "too many ticks");
-			}
-		} else if (ahead > 0) {
-			clock -= Math.min(ahead, 250_000L);
-		}
+	private void timer(ServerPlayer pl, long arrival, boolean idle) {
+		if (!normalRate(pl)) clock.restart();
+		boolean undo = switch (clock.tick(arrival, idle, () -> AntiCheat.othersGone(ac))) {
+			case FINE -> false;
+			case DROPPED, DROPPED_AGAIN, MORE -> AntiCheat.config.on(Check.TIMER.id) && !AntiCheat.config.quiet(Check.TIMER.id);
+			case FAST -> pos != null && !ac.awaitingTeleport() && unchecked(pl) == null && flag(Check.TIMER, "Timer", 1, f("ran %d ms ahead", clock.failedBy() / 1_000_000L));
+		};
+		if (undo) timerFailed();
+	}
+
+	/** Those ticks were too many: back to where it was a few of them ago. */
+	public void timerFailed() {
+		ServerPlayer pl = ac.player();
+		if (!AntiCheat.config.setbacks || pos == null || ac.awaitingTeleport() || unchecked(pl) != null) return;
+		Vec3 to = trail.size() < 6 ? pos : trail.stream().skip(trail.size() - 6).findFirst().orElse(pos);
+		put(free(pl, to) ? to : pos, "too many ticks");
 	}
 
 	// ------------------------------------------------------------ hits, digging and clicking
@@ -906,7 +1111,7 @@ public final class Bedrock extends Loose {
 
 	private boolean checksHands(ServerPlayer pl) {
 		// (one that never takes a teleport doesn't get to do what it wants)
-		return ticks >= REMEMBER && ticks >= graceUntil && pos != null && (!ac.awaitingTeleport() || waitSince >= 0 && ticks - waitSince > delayTicks() + 60) && !ac.mightBeSpectator() && !pl.isDeadOrDying();
+		return ticks >= REMEMBER && ticks >= graceUntil && pos != null && (!ac.awaitingTeleport() || ignoresTeleport()) && !ac.mightBeSpectator() && !pl.isDeadOrDying();
 	}
 
 	private boolean hit(Packet<?> p) {
@@ -929,7 +1134,8 @@ public final class Bedrock extends Loose {
 				}
 			}
 		} else if (ticks - hopHit > 200) hops = 0;
-		if (targets.add(id) && (targets.size() >= 3 || targets.size() == 2 && often(TWO, 100, true))
+		// (the exact check has these for a game that says when a tick is over)
+		if (!tells() && targets.add(id) && (targets.size() >= 3 || targets.size() == 2 && often(TWO, 100, true))
 				&& flag(Check.MULTI, "Multi Aura", 1, "hit " + targets.size() + " targets in one tick")) {
 			hitLock.add(ticks, Lock.SHORT);
 			drop |= cancels;
@@ -938,6 +1144,9 @@ public final class Bedrock extends Loose {
 		AABB box = ac.entities.possibleBox(e);
 		if (box == null) return drop;
 		box = box.inflate(e.getPickRadius() + 0.1);
+		// one that's seconds behind hits what it still sees there
+		AABB old = ac.entities.lateBox(e);
+		if (old != null) old = old.inflate(e.getPickRadius() + 0.1).minmax(box);
 		List<Vec3> eyes = eyes(pl);
 		double range = Math.max(3, pl.getAttributeValue(Attributes.ENTITY_INTERACTION_RANGE));
 		//#if MC >= 1.21.11
@@ -946,16 +1155,19 @@ public final class Bedrock extends Loose {
 		//#endif
 		// (a creative player on touch reaches much farther)
 		if (!ac.mightBeCreative()) {
-			double best = Double.MAX_VALUE;
-			for (Vec3 eye : eyes) best = Math.min(best, Combat.distance(eye, box));
+			Vec3[] from = eyes.toArray(new Vec3[0]);
+			double best = Combat.nearest(from, box);
 			double room = (touch() ? 0.7 : java && ticksItself ? 0.25 : 0.4) + (pl.isPassenger() ? 1 : 0);
-			// after a lag spike its hits come in late, and what it hit has moved on since
+			// After a lag spike its hits come in late, and what it hit has moved on since. One that's always that far behind
+			// doesn't get to hit it.
 			boolean late = behind > 400_000_000L;
 			if (best > range + room) {
 				if (late) drop |= cancels && best > range + 1.5;
+				else if (old != null && Combat.nearest(from, old) <= range + room) drop |= cancels;
 				else drop |= flag(Check.REACH, "Reach", best > range + 1.2 ? 2 : 1, f("%.2f blocks, max %.2f, %s", best, range, Combat.name(e))) && cancels;
 			}
 		}
+		if (old != null) box = old;
 		// On touch the camera can be outside the player and see over a wall it stands behind.
 		if (!touch() && !pl.isPassenger() && !sees(pl, eyes, box, null) && often(WALL, 200, false)) {
 			drop |= flag(Check.WALL, "Hit Through Wall", 1, "hit " + Combat.name(e) + " behind a wall") && cancels;
@@ -1030,7 +1242,7 @@ public final class Bedrock extends Loose {
 				boolean bad = blockLock.on(ticks);
 				starts.add(b.immutable());
 				// (a fire on the block it digs counts as one more)
-				if (starts.size() >= 4 || starts.size() == 3 && often(THREE, 100, false)) bad |= flag(Check.NUKER, "Nuker", 1, "started breaking " + starts.size() + " blocks in one tick");
+				if (!tells() && (starts.size() >= 4 || starts.size() == 3 && often(THREE, 100, false))) bad |= flag(Check.NUKER, "Nuker", 1, "started breaking " + starts.size() + " blocks in one tick");
 				if (buried(level, b)) bad |= often(BURIED, 200, false) && flag(Check.WALL, "Ghost Hand", 1, "started breaking a block with other blocks all around it");
 				else if (!touch() && !pl.isPassenger() && !sees(pl, eyes(pl), new AABB(b), b) && often(HIDDEN, 200, false)) bad |= flag(Check.WALL, "Ghost Hand", 1, "started breaking a block behind a wall");
 				aims.add(new Aim(DIG, new AABB(b), eyes(pl), "started breaking a block"));

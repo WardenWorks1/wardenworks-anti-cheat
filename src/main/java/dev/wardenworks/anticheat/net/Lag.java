@@ -27,6 +27,8 @@ public final class Lag {
 	/** Smoothed round trip time in ms, from our own pings. */
 	private double rttMs = -1;
 	private long lastRttMs;
+	/** When the last answer that counted got here. */
+	private long lastPong;
 
 	public Lag(AcPlayer ac) {
 		this.ac = ac;
@@ -139,6 +141,7 @@ public final class Lag {
 			confirmed++;
 		}
 		long ms = Math.max(0, (arrivedNanos - p[1]) / 1_000_000L);
+		lastPong = arrivedNanos;
 		lastRttMs = ms;
 		rttMs = rttMs < 0 ? ms : rttMs * 0.8 + ms * 0.2;
 		ac.timer.answered(p[1]);
@@ -191,6 +194,11 @@ public final class Lag {
 
 	public int pingMs() {
 		return rttMs < 0 ? -1 : (int) Math.round(rttMs);
+	}
+
+	/** When its last answer got here (System.nanoTime). */
+	public long lastPong() {
+		return lastPong;
 	}
 
 	public long lastPingMs() {

@@ -80,14 +80,19 @@ public final class Blocks {
 		breakSpeed = new Lagged(ac, 1);
 	}
 
-	/** Returns true to drop the packet. */
-	public boolean action(ServerboundPlayerActionPacket p) {
+	/** How long this client waits then. Since 26.4 it doesn't when it clicks another block. */
+	private int digWait() {
+		return ac.plays(778) ? 0 : DIG_WAIT;
+	}
+
+	/** {@code refused}: another check already turned it down. Returns true to drop the packet. */
+	public boolean action(ServerboundPlayerActionPacket p, boolean refused) {
 		switch (p.getAction()) {
 			case START_DESTROY_BLOCK, STOP_DESTROY_BLOCK, ABORT_DESTROY_BLOCK -> ac.movement.restoreGround();
 			default -> {
 			}
 		}
-		boolean drop = actionChecks(p);
+		boolean drop = actionChecks(p, refused);
 		// the client changes these blocks itself; marked after the checks, so they don't skip this very click
 		if (p.getAction() == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK
 				|| p.getAction() == ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK) {
@@ -97,7 +102,7 @@ public final class Blocks {
 		return drop;
 	}
 
-	private boolean actionChecks(ServerboundPlayerActionPacket p) {
+	private boolean actionChecks(ServerboundPlayerActionPacket p, boolean refused) {
 		BlockPos pos = p.getPos();
 		AcPlayer.Group g = ac.group;
 		switch (p.getAction()) {
@@ -125,7 +130,7 @@ public final class Blocks {
 				// nothing there to break, vanilla turns it down without loading the chunk
 				if (!pl.level().isLoaded(pos)) return false;
 				if (!ac.mightBeCreative() && !pl.getAbilities().instabuild) {
-					digPos = pos;
+					digPos = refused ? null : pos;
 					digStart = ac.clientTicks;
 					digRate = rate(pos);
 					// A block that breaks right away leaves the client's remembered spot alone, and the progress on it too:
@@ -134,6 +139,7 @@ public final class Blocks {
 					if (abortPos != null && abortTick == ac.clientTicks && digRate >= 1) remember(abortPos, abortFrom);
 					if (airRate(pos) < 1) remember(pos, ac.clientTicks);
 				}
+				if (refused) return true;
 				Vec3[] eyes = ac.combat.blockEyes(pl);
 				Aimed aim = new Aimed(pos, Vec3.atCenterOf(pos), false, eyes, pl.blockInteractionRange(), "started breaking", walls(eyes, pos), false, digBox(dev.wardenworks.anticheat.platform.V.level(pl), pos));
 				aimed.add(aim);
@@ -156,11 +162,16 @@ public final class Blocks {
 				// After a finished block the client waits 5 ticks before it digs again, no matter if the button is held
 				// or clicked again: it can start the next block, but the progress only moves after that. So this is the
 				// most ticks it can have dug. Counted even when we refuse the block, the client waits all the same.
-				long room = ac.clientTicks - finished - DIG_WAIT;
+				long room = ac.clientTicks - finished - digWait();
 				if (!ac.mightBeCreative()) finished = ac.clientTicks;
 				g.pastDrop = "breaking a block";
 				if (ac.keyAction("breaking a block") || ac.outOfOrder("finish breaking") || ac.inMenu("broke a block") || locked()) {
 					return refuse(pos, p.getSequence(), null);
+				}
+				if (refused) {
+					remember(pos, ac.clientTicks + digWait());
+					memDone[0] = true;
+					return true;
 				}
 				// The client only finishes the block it started, or a spot it remembers once it dug it again from 0.
 				// The server breaks a "finish" for the last block it was breaking right away, so finishing an old spot
@@ -168,10 +179,13 @@ public final class Blocks {
 				if ((started == null || !started.equals(pos)) && !ac.mightBeCreative() && !ac.mightBeSpectator()) {
 					int i = mem(pos);
 					String bad = null;
-					if (i < 0) {
+					double more = ac.bed == null ? 1 : ac.bed.digRoom(dev.wardenworks.anticheat.platform.V.level(ac.player()).getBlockState(pos));
+					if (more <= 0) {
+						// its version may have some other block there
+					} else if (i < 0) {
 						bad = "finished breaking a block it never started";
 					} else {
-						double r = rate(pos) * boost(pos, memFrom[i]);
+						double r = rate(pos) * boost(pos, memFrom[i]) * more;
 						long ticks = Math.min(ac.clientTicks - memFrom[i] + 1, room);
 						if ((ticks + 1) * (double) r < 1 - 1e-4) {
 							bad = "finished a block it came back to in " + Math.max(ticks, 0) + " ticks, needs " + (int) Math.ceil(1 / Math.max(r, 1e-6));
@@ -180,14 +194,14 @@ public final class Blocks {
 					if (bad != null && ac.flag(Check.BREAK, "Instant Rebreak", 1, bad)) {
 						// it starts over from 0 after any finish, also one we turn down
 						if (i >= 0) {
-							remember(pos, ac.clientTicks + DIG_WAIT);
+							remember(pos, ac.clientTicks + digWait());
 							memDone[0] = true;
 						}
 						return refuse(pos, p.getSequence(), null);
 					}
 				}
 				// finishing waits 5 ticks before it digs the same spot again
-				remember(pos, ac.clientTicks + DIG_WAIT);
+				remember(pos, ac.clientTicks + digWait());
 				memDone[0] = true;
 				if (again && ac.wrongOrder("Fast Break", "finished two blocks in one tick")) return refuse(pos, p.getSequence(), null);
 				if (ac.movement.surelyUsing() && ac.flag(Check.BUSY, "Multitask", 1, "broke a block while using " + ac.player().getUseItem().getHoverName().getString())) {
@@ -215,7 +229,7 @@ public final class Blocks {
 							detail += " (as fast as Haste " + ROMAN[h] + ", it " + (has > 0 ? "only has Haste " + ROMAN[Math.min(has, MAX_HASTE)] : "has no Haste") + ")";
 						}
 					} else {
-						detail = "broke the next block " + (room + DIG_WAIT) + " ticks after the last one, needs " + (need + DIG_WAIT) + " (skipped the wait between blocks)";
+						detail = "broke the next block " + (room + digWait()) + " ticks after the last one, needs " + (need + digWait()) + " (skipped the wait between blocks)";
 					}
 					if (ac.flag(Check.BREAK, type, 1, detail)) return refuse(was, p.getSequence(), null);
 					return false;
@@ -233,9 +247,8 @@ public final class Blocks {
 				return false;
 			}
 			case ABORT_DESTROY_BLOCK -> {
+				// (nothing goes on this one: newer versions and some mods stop a dig between ticks, like when a screen opens)
 				ac.outOfOrder("stop breaking");
-				ac.keyAction("breaking a block");
-				g.pastDrop = "breaking a block";
 				if (digPos != null && digPos.equals(pos)) digPos = null;
 				if (startPos != null && startPos.equals(pos)) startPos = null;
 				// it stops at 0 and keeps the spot (unless it went on to one that breaks right away, see above)
@@ -624,7 +637,8 @@ public final class Blocks {
 		ac.note("refused " + pos.toShortString() + " #" + sequence + " (" + StackWalker.getInstance().walk(f -> f.skip(1).findFirst().map(x -> "line " + x.getLineNumber()).orElse("?")) + ")");
 		ac.conn.ackBlockChangesUpTo(sequence);
 		for (BlockPos q : BlockPos.betweenClosed(pos.offset(-1, -1, -1), pos.offset(1, 1, 1))) {
-			if (level.isLoaded(q)) ac.conn.send(new ClientboundBlockUpdatePacket(level, q));
+			// (its own copy of the spot: this one moves on to the next block before the packet is written)
+			if (level.isLoaded(q)) ac.conn.send(new ClientboundBlockUpdatePacket(level, q.immutable()));
 		}
 		if (face != null) ac.conn.send(new ClientboundBlockUpdatePacket(level, pos.relative(face)));
 		if (digPos != null && digPos.equals(pos)) digPos = null;

@@ -20,7 +20,9 @@ It catches fly, speed, step, spider, jesus, no fall, high jump, air jump, hover,
 
 Every flag does something, every time. Bad movement gets put back to the last spot where the player was legit, and if they keep at it they go back further. No fall gets its fall damage back, even when it gets put back all the way down. Bad hits, breaks and clicks get cancelled, and totems or armor swapped with no inventory open get put back. After an aim, wall or no swing flag their hits get cancelled for a second, and for 5 seconds if it happens again soon after. Staff get an alert in chat right away.
 
-Bedrock players (Geyser/Floodgate) and Java players on another version (ViaVersion) get checked too. Their game doesn't move exactly like the server's version does, so they get a bit more room. Fly, speed, jesus, no fall, boat fly, lag fly, reach, kill aura, nuker, scaffold and fast break still get stopped. Checks that need the exact order of packets don't run on them, like auto crystal, instant rebreak and omni sprint. Both can be turned off in the config. NPCs from other plugins aren't checked.
+Bedrock players (Geyser/Floodgate) and Java players on another version (ViaVersion) get checked too. Their game doesn't move exactly like the server's version does, so they get a bit more room. Fly, speed, jesus, no fall, boat fly, lag fly, reach, kill aura, nuker, scaffold and fast break still get stopped. Both can be turned off in the config. NPCs from other plugins aren't checked.
+
+Java players on another version also get the PvP checks that go by the order of packets, like auto crystal, anchor macros, attribute swap and instant rebreak. On 1.9 to 1.21.1 it has to see most of them a few times before it flags, because those versions don't say when a tick is over. Bedrock doesn't get these, Geyser makes up the packets there. A few small ones don't run on either, like omni sprint and sprint spam.
 
 ## What it can't catch
 
@@ -28,7 +30,7 @@ Some cheats only change what the player sees, or do things a normal player could
 
 A kill aura that stands still, aims right at its target and sends everything in the right order looks like a good player. It gets caught when it slips up (reach, aim, walls, hitting before it moved). Auto totem only gets caught if the player does something else in the same tick. Fast use looks the same as clicking fast.
 
-Blink that lasts less than about 3 seconds looks the same as a lag spike, so only longer ones get caught. The moves still get checked either way, so they can't end up anywhere they couldn't walk. Standing still through a longer lag spike is fine too. Ping spoof gets caught once a player stops answering pings for 30 seconds.
+Blink that lasts less than about 3 seconds looks the same as a lag spike, so only longer ones get caught. The moves still get checked either way, so they can't end up anywhere they couldn't walk. Standing still through a longer lag spike is fine too. Ping spoof gets caught once a player stops answering pings for about 35 seconds.
 
 Mods that swap totems or armor with no inventory open will get flagged. Put `"Inventory"` in `silentChecks` if your players use those.
 

@@ -114,7 +114,7 @@ public final class Smart {
 	/** When it last said it was on the ground, -1 before we know. */
 	private long groundTick = -1;
 	private double usualPing = -1;
-	/** On Bedrock or another version of Java. */
+	/** On Bedrock, or a Java version that doesn't say when its ticks are over. */
 	private boolean translated;
 
 	/** What staff heard lately: the name, how sure it was and when. */
@@ -259,7 +259,7 @@ public final class Smart {
 		try {
 			now = ac.clientTicks;
 			int ping = ac.pingMs();
-			translated = ac.bed != null;
+			translated = ac.bed != null && !ac.bed.tells();
 			String lag = AntiCheat.froze() ? "the server froze for a moment"
 					: usualPing > 0 && ping > usualPing * 2 && ping - usualPing > 100 ? "their ping jumped to " + ping
 					: ac.onlineMillis() < 10_000 ? "they just joined" : null;
@@ -304,7 +304,7 @@ public final class Smart {
 	 */
 	private Judged judge(Check c, Group g, String type, long ms, @Nullable String lag) {
 		boolean generic = GENERIC.contains(type);
-		// how someone clicks and turns gets here through Geyser or ViaVersion first, so that says nothing
+		// what belongs to which tick is made up on the way here, so that says nothing
 		Pattern p = translated ? null : pattern(c, g, type, generic);
 		String name = p != null && generic ? p.name : type;
 

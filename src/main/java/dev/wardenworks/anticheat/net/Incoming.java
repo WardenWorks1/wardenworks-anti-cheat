@@ -48,8 +48,13 @@ public final class Incoming {
 			}
 			ac.seen(packet);
 			ac.pvp.seen(packet);
-			if (ac.bed != null && ac.bed.before(packet)) return true;
-			return switch (packet) {
+			boolean refused = ac.bed != null && ac.bed.before(packet);
+			if (refused && (ac.bed.geyser() || packet instanceof ServerboundMovePlayerPacket)) {
+				ac.invMove.missed();
+				return true;
+			}
+			// (what the looser checks turn down, the exact ones still have to know about)
+			return refused | switch (packet) {
 				case ServerboundPongPacket p -> {
 					ac.pong(p);
 					yield false;
@@ -78,9 +83,9 @@ public final class Incoming {
 					ac.blocks.swung(p.getHand());
 					yield ac.combat.swing(p.getHand());
 				}
-				case ServerboundPlayerActionPacket p -> ac.blocks.action(p) | ac.pvp.action(p);
+				case ServerboundPlayerActionPacket p -> ac.blocks.action(p, refused) | ac.pvp.action(p);
 				case ServerboundUseItemOnPacket p -> {
-					boolean dropped = ac.blocks.useItemOn(p);
+					boolean dropped = ac.blocks.useItemOn(p) || refused;
 					yield ac.pvp.useItemOn(p, dropped) || dropped;
 				}
 				case ServerboundUseItemPacket p -> ac.blocks.useItem(p) || ac.pvp.useItem(p);

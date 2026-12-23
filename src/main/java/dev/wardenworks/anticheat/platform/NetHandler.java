@@ -148,21 +148,31 @@ public final class NetHandler extends ChannelDuplexHandler {
 				if (WRAPPED.contains(packet.getClass())) {
 					@SuppressWarnings("unchecked")
 					Packet<ServerGamePacketListener> p = (Packet<ServerGamePacketListener>) packet;
-					return new Wrapped(p, this);
+					boolean hung = itsOwn(packet) && state.hung(now, packet instanceof ServerboundMovePlayerPacket || packet instanceof ServerboundMoveVehiclePacket);
+					return new Wrapped(p, this, now, hung);
 				}
 			}
 		}
 		return msg;
 	}
 
+	/** From its own game on every version. ViaVersion makes up the others for older ones, so those say nothing about its connection. */
+	private boolean itsOwn(Packet<?> p) {
+		return !(p instanceof ServerboundClientTickEndPacket) && !(p instanceof ServerboundPlayerInputPacket) && (state.answers || !(p instanceof ServerboundPongPacket));
+	}
+
 	/** Goes through vanilla's queue to the server thread, where the checks look at it right before vanilla does. */
 	static final class Wrapped implements Packet<ServerGamePacketListener> {
 		final Packet<ServerGamePacketListener> inner;
 		final NetHandler h;
+		final long at;
+		final boolean hung;
 
-		Wrapped(Packet<ServerGamePacketListener> inner, NetHandler h) {
+		Wrapped(Packet<ServerGamePacketListener> inner, NetHandler h, long at, boolean hung) {
 			this.inner = inner;
 			this.h = h;
+			this.at = at;
+			this.hung = hung;
 		}
 
 		@Override
@@ -178,6 +188,8 @@ public final class NetHandler extends ChannelDuplexHandler {
 			//#else
 			PacketUtils.ensureRunningOnSameThread(this, listener, l.player.serverLevel());
 			//#endif
+			h.state.at = at;
+			h.state.hung = hung;
 			h.onMain(l, inner);
 		}
 

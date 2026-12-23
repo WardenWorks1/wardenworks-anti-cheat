@@ -94,6 +94,23 @@ public final class AntiCheat {
 
 	private static long lastTickNanos, frozeTick = -1000;
 
+	/**
+	 * Is a good part of the other players gone right now too, or were they just now? Then it's the server's connection, not
+	 * theirs. Ones on the same address don't count: a cheat could pull the plug on a second account.
+	 */
+	public static boolean othersGone(AcPlayer ac) {
+		long now = System.nanoTime();
+		Object mine = ac.address();
+		int all = 0, gone = 0;
+		for (AcPlayer o : PLAYERS.values()) {
+			// (for older versions ViaVersion makes the ends of ticks up)
+			if (o == ac || o.fake || !o.net.ticks() || o.bed != null && !o.bed.ticksItself() || mine != null && mine.equals(o.address())) continue;
+			all++;
+			if (o.net.gone(now)) gone++;
+		}
+		return gone > 0 && gone * 3 >= all;
+	}
+
 	/** The server stood still for a moment in the last 2 seconds, or did just now. */
 	static boolean froze() {
 		return serverTicks - frozeTick <= 40 || lastTickNanos != 0 && System.nanoTime() - lastTickNanos > 300_000_000L;

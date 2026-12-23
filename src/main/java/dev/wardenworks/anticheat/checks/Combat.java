@@ -189,15 +189,22 @@ public final class Combat {
 		range = entityRange(player);
 		//#endif
 		box = box.inflate(margin);
+		// one that's seconds behind hits what it still sees there: no cheat, but too late to count
+		AABB late = ac.entities.lateBox(target);
+		if (late != null) late = late.inflate(margin).minmax(box);
 		Vec3[] eyes = eyes(player);
 		double push = pistonPush();
 		double slack = POS_SLACK + EPS + push + (player.isPassenger() ? 1.0 : 0);
-		double best = Double.MAX_VALUE;
-		for (Vec3 eye : eyes) best = Math.min(best, distance(eye, box));
+		double best = nearest(eyes, box);
 		if (best > range + slack) {
-			String d = String.format(Locale.ROOT, "%.3f blocks, max %.2f, %s", best, range, name(target));
-			drop |= cancel(Check.REACH, "Reach", best - range > 0.5 ? 2 : 1, d);
+			if (late != null && nearest(eyes, late) <= range + slack) {
+				drop |= AntiCheat.config.cancelBadHits && ac.on(Check.REACH) && !AntiCheat.config.quiet(Check.REACH.id);
+			} else {
+				String d = String.format(Locale.ROOT, "%.3f blocks, max %.2f, %s", best, range, name(target));
+				drop |= cancel(Check.REACH, "Reach", best - range > 0.5 ? 2 : 1, d);
+			}
 		}
+		if (late != null) box = late;
 		// Behind walls from every eye, whichever way it looks: that needs no rotation, so it's stopped right away.
 		boolean walled = !player.isPassenger() && push == 0 && hidden(eyes, box, range + slack);
 		boolean acted = walled && ac.flag(Check.WALL, "Hit Through Wall", 1, "hit " + name(target) + " behind a wall" + hitBlock(level));
@@ -247,10 +254,10 @@ public final class Combat {
 		return false;
 	}
 
-	/** A spear stab: the client swings right after it like after a hit. */
+	/** A spear stab: the client swings right after it like after a hit (since 26.3 it doesn't say so). */
 	public boolean stab() {
 		boolean drop = ac.group.swingOwed && !ac.mightBeSpectator() && cancel(Check.SWING, "No Swing", 1, "stabbed again without swinging");
-		ac.group.swingOwed = true;
+		ac.group.swingOwed = !ac.plays(777);
 		return drop || !ac.mightBeSpectator() && locked();
 	}
 
@@ -349,6 +356,13 @@ public final class Combat {
 		// a crawl space: no room to crouch
 		AABB b = p.getBoundingBox();
 		return !p.level().noCollision(p, new AABB(b.minX, b.minY, b.minZ, b.maxX, b.minY + 1.5, b.maxZ).deflate(1.0E-3));
+	}
+
+	/** From the eye that's closest to it. */
+	static double nearest(Vec3[] eyes, AABB box) {
+		double best = Double.MAX_VALUE;
+		for (Vec3 eye : eyes) best = Math.min(best, distance(eye, box));
+		return best;
 	}
 
 	static double distance(Vec3 eye, AABB box) {

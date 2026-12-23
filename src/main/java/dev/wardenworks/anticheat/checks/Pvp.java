@@ -51,6 +51,9 @@ import org.jetbrains.annotations.Nullable;
  * the action came from a packet handler: a cheat that reacts the moment a crystal spawns or a totem pops. Crystal
  * spawns and totem pops get a ping right after them (see NetHandler), so that answer comes right away.
  * <p>
+ * Java before 1.21.2 doesn't say when a tick is over. There it goes by what gets here at the same moment, and only what
+ * happens a few times counts (see Bursts).
+ * <p>
  * The bad packet itself always gets refused when we know in time. Doing it again (or the first time, when it already
  * went through) also refuses the player's hits, entity and block clicks, item uses and hand swaps for a while.
  */
@@ -84,6 +87,9 @@ public final class Pvp {
 	private final Lock lock = new Lock();
 	/** Hits on entities whose spawn ping wasn't answered yet: flagged once it is, unless it got lost. */
 	private final ArrayList<Suspect> suspects = new ArrayList<>(2);
+	/** Java before 1.21.2 hit a crystal between the answers to the pings around its spawn: the second ping, and when the first answer came. */
+	private int insidePing = -1;
+	private long insideFrom;
 
 	public Pvp(AcPlayer ac) {
 		this.ac = ac;
@@ -100,19 +106,21 @@ public final class Pvp {
 
 	/** Would a flag on this check be acted on (not off, silent or exempt)? */
 	private boolean acts(Check c) {
-		return ac.on(c) && !AntiCheat.config.quiet(c.id) && AntiCheat.config.cancelBadHits;
+		return AntiCheat.config.enabled && AntiCheat.config.on(c.id) && ac.counts(c, c.id) && !AntiCheat.config.quiet(c.id) && AntiCheat.config.cancelBadHits;
 	}
 
 	// ------------------------------------------------------------ every packet
 
 	/** Every incoming packet, before the checks that handle it. */
 	public void seen(Packet<?> p) {
+		if (ac.bed != null && !ac.bed.tells()) return;
 		if (p instanceof ServerboundPongPacket) {
 			if (act == null) pongBefore = true;
 			if (act == null || pongChecked) return;
 			pongChecked = true;
 			// Still joining or loading the next world: the client sends its hotbar slot along with the first packets it reads.
-			if (!ac.clientLoaded || ac.clientTicks < 20) return;
+			// (ViaVersion says 1.21.3 has loaded before it has)
+			if (!ac.clientLoaded || ac.clientTicks < 20 || ac.bed != null && ac.bed.newWorld()) return;
 			oddPongs = Math.min(3, oddPongs + 1);
 			if (oddPongs < 2 && (strayPongs || actKind.equals("Packet Order"))) return;
 			// A crystal hit, a totem or an anchor from a packet handler is a macro. Anything else might be some client mod.
@@ -134,7 +142,10 @@ public final class Pvp {
 				case DROP_ITEM, DROP_ALL_ITEMS -> {
 				}
 				case SWAP_ITEM_WITH_OFFHAND -> acted("swapping hands", pl.getMainHandItem().is(Items.TOTEM_OF_UNDYING) || pl.getOffhandItem().is(Items.TOTEM_OF_UNDYING) ? "Auto Totem" : null);
-				case RELEASE_USE_ITEM -> acted("letting go of an item", null);
+				// (26.4 lets go of it between ticks too, when it pauses)
+				case RELEASE_USE_ITEM -> {
+					if (!ac.plays(778)) acted("letting go of an item", null);
+				}
 				case START_DESTROY_BLOCK, STOP_DESTROY_BLOCK -> acted("digging", null);
 				// Stopping a dig gets a cheat nothing, and some client mods stop it between ticks (seen on a live server).
 				case ABORT_DESTROY_BLOCK -> {
@@ -195,7 +206,7 @@ public final class Pvp {
 			else if (entity != -1 && entity != tracked && !behindCrystal(target)) bad = "clicked " + name + " right after " + entityName + " in the same tick";
 			if (bad != null) {
 				String kind = crystal != null || crystalBox != null ? "Auto Crystal" : blockAnchor ? "Anchor Macro" : "Multitask";
-				if (ac.flag(Check.ORDER, kind, 1, bad + ", but a tick only ever aims at one thing")) {
+				if (ac.wrongOrder(kind, bad + ", but a tick only ever aims at one thing")) {
 					lock(0);
 					drop = true;
 				}
@@ -216,6 +227,9 @@ public final class Pvp {
 				suspects.add(new Suspect(q, crystal != null, (attack ? "hit " : "clicked ") + name + " before the client could have it (it hadn't answered the ping sent right before it)"));
 			}
 			drop |= acts(Check.GHOST);
+		} else if (q >= 0 && attack && crystal != null && ac.bed != null && !ac.bed.tells() && ac.bed.answers() && ac.lag.confirmed() == q + 1) {
+			insidePing = q + 1;
+			insideFrom = ac.lag.lastPong();
 		}
 		if (locked() && AntiCheat.config.cancelBadHits) drop = true;
 		return drop;
@@ -223,6 +237,13 @@ public final class Pvp {
 
 	/** Pongs confirmed more pings: a suspect whose spawn ping got its own answer was a hit on an entity not there yet. */
 	public void confirmed() {
+		if (insidePing >= 0 && ac.lag.has(insidePing)) {
+			boolean sure = !ac.lag.skipped(insidePing) && ac.bed.inside(ac.lag.lastPong() - insideFrom);
+			insidePing = -1;
+			if (sure && !ac.mightBeSpectator() && ac.flag(Check.ORDER, "Auto Crystal", 1, "keeps hitting crystals while it's still reading the packets they came with, so that came from a packet handler, not the keys")) {
+				lock(Lock.FULL);
+			}
+		}
 		if (suspects.isEmpty()) return;
 		for (int i = 0; i < suspects.size(); i++) {
 			Suspect s = suspects.get(i);
@@ -257,7 +278,7 @@ public final class Pvp {
 			block = hit;
 			blockAnchor = "Anchor Macro".equals(kind);
 		}
-		if (bad != null && ac.flag(Check.ORDER, kind, 1, bad + ", but a tick only ever aims at one thing")) {
+		if (bad != null && ac.wrongOrder(kind, bad + ", but a tick only ever aims at one thing")) {
 			lock(0);
 			return dropped || refuse(p);
 		}

@@ -57,6 +57,7 @@ public final class Guard extends Loose {
 		moves.reset(0, 0.2);
 		landed();
 		forgetGlide();
+		forgetHold();
 		ac.movement.startOver();
 		ac.setback(to, Vec3.ZERO, why);
 	}
@@ -84,6 +85,7 @@ public final class Guard extends Loose {
 		Vec3 v = pl.getDeltaMovement();
 		pos = from = pl.position();
 		forgetGlide();
+		forgetHold();
 		moves.reset(Math.max(0.42, v.y), Math.max(0.4, Math.hypot(v.x, v.z)));
 	}
 
@@ -92,6 +94,7 @@ public final class Guard extends Loose {
 		pos = from = safe = null;
 		forgetAnchor();
 		forgetGlide();
+		forgetHold();
 		pushes.clear();
 		spinUntil = 0;
 		moves.reset(0.42, 0.4);
@@ -125,8 +128,10 @@ public final class Guard extends Loose {
 		Vec3 d = to.subtract(pos);
 		pos = to;
 		forgetGlide();
-		if (exact) moves.track(d.y, Math.hypot(d.x, d.z));
-		else trust(d, 1, ac.player().isFallFlying());
+		if (exact) {
+			moves.track(d.y, Math.hypot(d.x, d.z));
+			forgetHold();
+		} else trust(d, 1, ac.player().isFallFlying());
 		return false;
 	}
 
@@ -165,6 +170,10 @@ public final class Guard extends Loose {
 		if (type == null) {
 			pos = to;
 			if (s.ground && !s.odd && moves.clean() && Math.abs(d.y) < 0.01) stands(to);
+			return false;
+		}
+		if (told(pl, type, to, d)) {
+			pos = to;
 			return false;
 		}
 		String[] what = name(type, s, d);

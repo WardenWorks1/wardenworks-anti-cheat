@@ -3,6 +3,7 @@ package dev.wardenworks.anticheat.checks;
 import dev.wardenworks.anticheat.core.AcPlayer;
 import dev.wardenworks.anticheat.core.AntiCheat;
 import dev.wardenworks.anticheat.core.Check;
+import dev.wardenworks.anticheat.core.LogFile;
 import dev.wardenworks.anticheat.platform.Fx;
 import dev.wardenworks.anticheat.platform.Priv;
 import dev.wardenworks.anticheat.platform.V;
@@ -11,6 +12,7 @@ import dev.wardenworks.anticheat.sim.BedrockMoves;
 import java.util.ArrayDeque;
 import java.util.Locale;
 import net.minecraft.core.BlockPos;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
@@ -66,6 +68,11 @@ abstract class Loose {
 		return 0.45;
 	}
 
+	/** How many times as fast as the server says it may run on the ground. */
+	protected double runs() {
+		return 1;
+	}
+
 	protected final int delayTicks() {
 		return delay() / 50 + 1;
 	}
@@ -90,9 +97,14 @@ abstract class Loose {
 		boolean fastGround;
 		/** Only blocks it may see differently than the server hold it up here. */
 		boolean soft;
+		/** Anti-ESP shows it stone there, so it surely sees that. */
+		boolean shown;
+		/** It's partly in a block already: one got put there, or closed on it. */
+		boolean inside;
 	}
 
 	private final Around around = new Around();
+	private final it.unimi.dsi.fastutil.ints.IntOpenHashSet pushIds = new it.unimi.dsi.fastutil.ints.IntOpenHashSet();
 
 	/** Blocks where up and down work differently, or where Bedrock and Java don't agree on the shape. */
 	private static boolean odd(BlockState st, Around s) {
@@ -132,7 +144,7 @@ abstract class Loose {
 	/** dip: how much lower than both it may have been in between (0 or less). It can land and jump again in a tick we never got. */
 	protected final Around look(ServerPlayer pl, Vec3 a, Vec3 b, double dip) {
 		Around s = around;
-		s.ground = s.odd = s.fluid = s.ceiling = s.wall = s.fastGround = s.climb = s.column = s.bounce = s.piston = s.missing = s.soft = false;
+		s.ground = s.odd = s.fluid = s.ceiling = s.wall = s.fastGround = s.climb = s.column = s.bounce = s.piston = s.missing = s.soft = s.shown = s.inside = false;
 		s.clean = s.sure = true;
 		s.slipMax = 0.6;
 		s.slipMin = 1;
@@ -145,6 +157,8 @@ abstract class Loose {
 		// half the player and as much room again (its size can change)
 		double size = Mth.clamp(sizes.of(pl.getScale()), 0.0625, 16), wide = 0.3 * size + 0.3, tall = 1.8 * size;
 		double x0 = Math.min(a.x, b.x) - wide, x1 = Math.max(a.x, b.x) + wide, z0 = Math.min(a.z, b.z) - wide, z1 = Math.max(a.z, b.z) + wide;
+		double head = Math.min(tall, pl.getBbHeight());
+		AABB was = body(a, size, head), is = body(b, size, head);
 		CollisionContext ctx = CollisionContext.of(pl);
 		BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos(), over = new BlockPos.MutableBlockPos();
 		for (int x = Mth.floor(x0); x <= Mth.floor(x1); x++)
@@ -174,12 +188,17 @@ abstract class Loose {
 					for (AABB box : shape.toAabbs()) {
 						AABB q = box.move(m);
 						if (q.maxX <= x0 || q.minX >= x1 || q.maxZ <= z0 || q.minZ >= z1) continue;
+						if (q.intersects(was)) s.inside = true;
 						if (full && q.maxY > low + 0.7 && q.minY < high + tall) s.wall = true;
 						if (q.minY >= low + tall - 0.4 && q.minY <= high + tall + 0.6) s.ceiling = true;
 						if (q.maxY < low - 0.3 || q.maxY > high + 0.65) continue;
-						// the side of a wall is nothing to stand on: something else sits right on top of this one
+						// The side of a wall is nothing to stand on: something else sits right on top of this one. (Unless it stands in
+						// that wall a bit. A pearl can put it there, and then the block below holds it up.)
 						over.set(x, Mth.floor(q.maxY + 0.05), z);
-						if (over.getY() != y && level.isLoaded(over) && level.getBlockState(over).isCollisionShapeFullBlock(level, over)) continue;
+						if (over.getY() != y && level.isLoaded(over) && level.getBlockState(over).isCollisionShapeFullBlock(level, over)) {
+							AABB top = new AABB(over);
+							if (!top.intersects(was) && !top.intersects(is)) continue;
+						}
 						s.ground = true;
 						double slip = st.getBlock().getFriction();
 						s.slipMax = Math.max(s.slipMax, slip);
@@ -198,7 +217,7 @@ abstract class Loose {
 		}
 		// it can stand on the stone Anti-ESP shows it there
 		if (ac.world.antiEspFakeIn(feet)) {
-			s.ground = true;
+			s.ground = s.shown = true;
 			s.clean = s.sure = false;
 		}
 		if (placedNear(level, low, high, x0, x1, z0, z1) || ownBlocks(feet)) {
@@ -217,21 +236,70 @@ abstract class Loose {
 			if (V.collides(e, pl)) {
 				s.ground = firm = true;
 				s.clean = false;
-			} else if (e.isPushable()) s.pushers++;
+			} else if (e.isPushable()) {
+				s.pushers++;
+				pushIds.add(e.getId());
+			}
 		}
+		// and the ones it still has next to it that are somewhere else here already, or dead: a mob it just hit
+		ac.entities.clientPushers(body.inflate(0.1), pushIds, mob -> s.pushers++);
+		pushIds.clear();
 		s.soft = !firm && (s.ground || s.odd);
 		return s;
 	}
 
-	/** How far up and how long only blocks it may see differently held it, lately. */
-	private double held;
+	/** Its body at this spot, a bit smaller than it is: standing right next to a block isn't being in it. */
+	private static AABB body(Vec3 at, double size, double high) {
+		double w = 0.3 * size - 0.02;
+		return new AABB(at.x - w, at.y + 0.02, at.z - w, at.x + w, at.y + Math.max(0.1, high - 0.1), at.z + w);
+	}
+
+	/** How far up blocks it may see differently took it since it last stood on something real, and for how many ticks they held it. */
+	private double climbed;
+	private int held;
+	/** That's what it stood on last. */
+	private boolean onSoft;
 
 	/** Those are good for a moment, not for a way up into the sky. rise: how far up it went in these n ticks. */
 	protected final void hold(Around s, double rise, int n) {
-		held = Math.max(0, held - 0.05 * n);
-		if (!s.soft || rise < -0.05 * n) return;
-		held += Math.max(0, rise) + 0.1 * n;
-		if (held > 4) s.ground = s.odd = s.bounce = false;
+		if (!s.soft && (s.ground || s.odd)) {
+			forgetHold();
+			return;
+		}
+		onSoft |= s.soft;
+		// (a jump off one of them counts, being thrown up doesn't)
+		if (rise < 0 || onSoft && !pushing) climbed = Math.max(0, climbed + rise);
+		// (what Anti-ESP shows it holds it up for as long as that does)
+		if (!s.soft) held = Math.max(0, held - n);
+		else if (!s.shown) held += n;
+		if (s.soft && rise >= -0.05 * n && (climbed > 4 || held > 80)) s.ground = s.odd = s.bounce = false;
+	}
+
+	protected final void forgetHold() {
+		climbed = 0;
+		held = 0;
+		onSoft = false;
+	}
+
+	/** When it last got told what's under it. */
+	private long toldTick = -1000;
+
+	/**
+	 * It stands still up there like on a block, and we have none. It may still see one that's gone for us, something can take
+	 * a block away without a word to it. So before that counts it gets told once what's there: then a real client falls.
+	 */
+	protected final boolean told(ServerPlayer pl, String type, Vec3 at, Vec3 d) {
+		if (!type.equals("Hover") || d.lengthSqr() > 1e-8 || !pl.onGround() || ticks - toldTick < 200) return false;
+		double sixteenths = at.y * 16;
+		if (Math.abs(sixteenths - Math.rint(sixteenths)) > 0.02) return false;
+		toldTick = ticks;
+		ServerLevel level = V.level(pl);
+		for (BlockPos b : BlockPos.betweenClosed(BlockPos.containing(at.x - 0.3, at.y - 0.6, at.z - 0.3), BlockPos.containing(at.x + 0.3, at.y - 0.01, at.z + 0.3)))
+			if (level.isLoaded(b)) ac.conn.send(new ClientboundBlockUpdatePacket(level, b.immutable()));
+		LogFile.write(ac.name() + " stands on a block we don't have (" + f("%.1f %.1f %.1f", at.x, at.y, at.z) + "): told it what's there");
+		moves.forgive();
+		forgetHold();
+		return true;
 	}
 
 	/** Blocks there that it only just changed itself, or that the server turned down. */
@@ -355,6 +423,8 @@ abstract class Loose {
 
 	/** How many ticks of Dolphin's Grace it may still have. */
 	protected boolean dolphin;
+	/** The most a sprint adds in a tick, going by the server. */
+	protected double sprint;
 
 	protected final void fill(ServerPlayer pl, Around s, Vec3 d, int n) {
 		BedrockMoves.Step t = step;
@@ -372,7 +442,8 @@ abstract class Loose {
 		t.slipMin = s.slipMin;
 		double walk = pl.getAttributeValue(Attributes.MOVEMENT_SPEED);
 		double fast = speed.of(pl.isSprinting() ? walk : walk * 1.3);
-		t.speed = fast * (s.fastGround ? 1.7 : 1);
+		sprint = fast * (s.fastGround ? 1.7 : 1);
+		t.speed = sprint * runs();
 		var hop = pl.getEffect(Fx.JUMP_BOOST);
 		t.jump = jump.of(pl.getAttributeValue(Attributes.JUMP_STRENGTH) + (hop == null ? 0 : 0.1 * (hop.getAmplifier() + 1)));
 		t.climb = climb.of(Math.max(0.6, pl.getAttributeValue(Attributes.STEP_HEIGHT)));
@@ -395,8 +466,9 @@ abstract class Loose {
 		t.drag = dolphin ? 0.97 : 0.91;
 		// Bedrock keeps its spot as a float: far out that's a few thousandths of a block
 		t.room = 2 * Math.ulp((float) Math.max(Math.abs(pos.x), Math.abs(pos.z))) + 0.06 * Math.min(4, s.pushers);
+		t.slack = 0.15;
 		t.pushes = pushes;
-		t.gaps = false;
+		t.gaps = t.hung = false;
 		pushing = livePushes();
 	}
 
@@ -412,6 +484,7 @@ abstract class Loose {
 
 	/** Nobody checked how it got there. Keeps up with how fast it goes, as far as that's believable. */
 	protected final void trust(Vec3 d, int n, boolean gliding) {
+		forgetHold();
 		moves.reset(Math.min(d.y / n, gliding ? 3 : 1.2), Math.min(Math.hypot(d.x, d.z) / n * (gliding ? 0.99 : 0.91), gliding ? 4.5 : 2));
 	}
 

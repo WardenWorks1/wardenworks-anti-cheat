@@ -12,6 +12,40 @@ public final class ConnState {
 	private final ConcurrentLinkedQueue<long[]> tickEnds = new ConcurrentLinkedQueue<>();
 	public final ConcurrentLinkedQueue<Long> pongs = new ConcurrentLinkedQueue<>();
 
+	/** Its game answers our pings itself. For Java before 1.17 ViaVersion does. */
+	public volatile boolean answers = true;
+	/** Main thread: when the packet being handled got here, and if two ticks may have got here at once around then (see {@link #hung}). */
+	public long at;
+	public boolean hung;
+	/** Network thread: when the last packet came, when the last move came, and until when what comes in may be from a while ago. */
+	private long lastIn = System.nanoTime(), lastMove = lastIn, hungUntil = lastIn;
+
+	/**
+	 * Network thread: its game sent something. True when two of its ticks may be coming in at once. That only happens after nothing came for
+	 * about a tick: the connection or its game hung. One that moves says so every tick, so for that it takes longer.
+	 */
+	public boolean hung(long now, boolean move) {
+		long quiet = now - lastIn;
+		if (quiet > 45_000_000L && now - lastMove > 65_000_000L) hungUntil = now + Math.min(quiet, 1_000_000_000L);
+		lastIn = now;
+		if (move) lastMove = now;
+		return now - hungUntil < 0;
+	}
+
+	/** When the last end of a tick came in, and the last one after a second or more with none (System.nanoTime, 0 for never). */
+	private volatile long lastTick, back;
+
+	/** Its ticks stopped coming for a second or more, just now or in the last 10 seconds. Any thread. */
+	public boolean gone(long now) {
+		long last = lastTick, b = back;
+		return last != 0 && now - last >= 1_000_000_000L || b != 0 && now - b < 10_000_000_000L;
+	}
+
+	/** It ever sent the end of a tick. */
+	public boolean ticks() {
+		return lastTick != 0;
+	}
+
 	private long windowStart;
 	private int inWindow;
 	public volatile boolean flooding;
@@ -61,6 +95,8 @@ public final class ConnState {
 	}
 
 	public void tickEnd(long now) {
+		if (lastTick != 0 && now - lastTick >= 1_000_000_000L) back = now;
+		lastTick = now;
 		if (inLine > sure && ++ticksSince >= SURE_TICKS) sure = inLine;
 		tickEnds.add(new long[] {now, sure});
 	}
