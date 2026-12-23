@@ -136,7 +136,14 @@ public final class InvMove {
 				: p.clickType() == ClickType.SWAP && p.buttonNum() == 40 ? pl.getOffhandItem() : ItemStack.EMPTY;
 		if (p.containerId() != 0) return p.clickType() == ClickType.QUICK_MOVE ? "Chest Stealer" : "Inventory Click";
 		if (p.clickType() == ClickType.THROW) return "Inventory Cleaner";
-		boolean totem = in.is(Items.TOTEM_OF_UNDYING) || carried.is(Items.TOTEM_OF_UNDYING) || swapped.is(Items.TOTEM_OF_UNDYING);
+		// Only a totem on its way to a hand (hotbar or offhand). One that gets swapped out of the hotbar makes room for
+		// something else: building mods do that when they pick a block.
+		boolean toHand = slot >= 36 && slot <= 45;
+		boolean totem = switch (p.clickType()) {
+			case SWAP -> in.is(Items.TOTEM_OF_UNDYING) || slot == 45 && swapped.is(Items.TOTEM_OF_UNDYING);
+			case QUICK_MOVE -> !toHand && in.is(Items.TOTEM_OF_UNDYING);
+			default -> carried.is(Items.TOTEM_OF_UNDYING) ? toHand : !toHand && in.is(Items.TOTEM_OF_UNDYING);
+		};
 		boolean offhand = slot == 45 || p.clickType() == ClickType.SWAP && p.buttonNum() == 40;
 		if (totem) return "Auto Totem";
 		if (offhand) return "Offhand";

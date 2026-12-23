@@ -95,6 +95,9 @@ public final class Movement {
 	private final int[] nextB = new int[MAX_ALTS + 1], nextJd = new int[MAX_ALTS + 1];
 	private final boolean[] nextAtk = new boolean[MAX_ALTS + 1], nextUse = new boolean[MAX_ALTS + 1];
 	private final SimPlayer.Fly[] nextFly = new SimPlayer.Fly[MAX_ALTS + 1];
+	private final boolean[] nextEarly = new boolean[MAX_ALTS + 1];
+	/** This guess: the sprint was on before the client's tick started (see run). */
+	private boolean early;
 	private final SimPlayer.State phaseTmp = new SimPlayer.State(), borderTmp = new SimPlayer.State();
 	private long phaseFlipTick = -1000;
 	/** Client tick it last stopped dead for a tick (see tickInner). */
@@ -134,6 +137,8 @@ public final class Movement {
 	private int resetStamp;
 	private double advantage;
 	private int rideStamp = -1, riddenVehicle = -1;
+	/** Where the last "gets on" or "gets off" was among the packets we sent. */
+	private int rideSeq = -1;
 	private long riptideUntil = -1;
 	/** Rockets pulling this player: id to {added stamp, removed stamp or -1}. */
 	private final Int2ObjectOpenHashMap<int[]> rockets = new Int2ObjectOpenHashMap<>();
@@ -249,6 +254,11 @@ public final class Movement {
 			// the answer to a teleport or turn: no tick, just where it is now
 			yaw = p.getYRot(yaw);
 			pitch = p.getXRot(pitch);
+			if (p.hasRotation()) {
+				echoYaw = yaw;
+				echoPitch = pitch;
+				echoKnown = true;
+			}
 			if (p.hasPosition()) {
 				lastSent = new Vec3(p.getX(0), p.getY(0), p.getZ(0));
 				// the client is at the teleport now; a riptide follow measures from here, not from before it
@@ -272,6 +282,13 @@ public final class Movement {
 		yaw = p.getYRot(yaw);
 		pitch = p.getXRot(pitch);
 		if (p.hasRotation()) {
+			echoKnown = false;
+			if (!sentKnown || !sameSpot(p)) priorKnown = false;
+			else if (yaw != sentYaw) {
+				priorYaw = sentYaw;
+				priorPitch = sentPitch;
+				priorKnown = true;
+			}
 			sentYaw = yaw;
 			sentPitch = pitch;
 			sentKnown = true;
@@ -321,7 +338,100 @@ public final class Movement {
 	}
 
 	public void input(Input in) {
-		input = in;
+		input = told = in;
+		untoldForward = false;
+	}
+
+	/** The keys in the client's last key packet. {@link #input} is what we go by: those, and W with untoldForward. */
+	private Input told = Input.EMPTY;
+	private boolean untoldForward;
+	/** The rotation in its last teleport answer, while no tick has sent a newer one. */
+	private float echoYaw, echoPitch;
+	private boolean echoKnown;
+	/** What it had sent before its last turn, when that turn came while it stood still (a building mod aiming a block). */
+	private float priorYaw, priorPitch;
+	private boolean priorKnown;
+
+	private static boolean anyDirection(Input in) {
+		return in.forward() || in.backward() || in.left() || in.right();
+	}
+
+	/**
+	 * Some clients leave out a packet (seen on a live server): they walk with W held and never say so, or go on with the
+	 * rotation a teleport gave them while the last one they sent is older. Their moves are normal ones, a step of
+	 * walking, but not for the keys and rotation we had, which flagged Speed and Omni Sprint. So when a move goes off some
+	 * other way than what we have, try W, and the rotations it did tell us. Only taken when the move fits exactly, so it
+	 * never lets anything go faster or another way than a real player could.
+	 */
+	private void untold(SimPlayer s, Vec3 claimed, boolean turned, int must, int can, int boosts, boolean[] uses) {
+		if (warmup > 0) return;
+		Vec3 v = s.getDeltaMovement();
+		double ax = claimed.x - s.getX() - v.x, az = claimed.z - s.getZ() - v.z, a = Math.sqrt(ax * ax + az * az);
+		s.save(base);
+		if (untoldForward) {
+			if (fits(s, claimed, must, can, boosts, uses)) return;
+			// let go of it again
+			Input w = input;
+			input = told;
+			// neither fits (a wall, a block it sees differently): go by which way it went
+			if (!fits(s, claimed, must, can, boosts, uses) && a >= 0.003 && along(w, yaw, ax, az) > 0.5 * a) input = w;
+			else untoldForward = false;
+			return;
+		}
+		if (a < 0.003) return;
+		if (!anyDirection(told)) {
+			Input w = new Input(true, false, false, false, told.jump(), told.shift(), told.sprint());
+			if (along(w, yaw, ax, az) < 0.99 * a) return;
+			input = w;
+			if (fits(s, claimed, must, can, boosts, uses)) {
+				untoldForward = true;
+				ac.note("movement: walks forward without having said so");
+			} else input = told;
+			return;
+		}
+		if (turned || along(input, yaw, ax, az) > 0.999 * a) return;
+		if (echoKnown && turnsOut(s, claimed, echoYaw, echoPitch, ax, az, a, must, can, boosts, uses)) return;
+		if (priorKnown) turnsOut(s, claimed, priorYaw, priorPitch, ax, az, a, must, can, boosts, uses);
+	}
+
+	/** Goes on with this rotation if the move fits it exactly. */
+	private boolean turnsOut(SimPlayer s, Vec3 claimed, float y, float x, double ax, double az, double a, int must, int can, int boosts, boolean[] uses) {
+		if (y == yaw || along(input, y, ax, az) < 0.99 * a) return false;
+		float wasYaw = yaw, wasPitch = pitch;
+		yaw = y;
+		pitch = x;
+		if (!fits(s, claimed, must, can, boosts, uses)) {
+			yaw = wasYaw;
+			pitch = wasPitch;
+			return false;
+		}
+		sentYaw = tickYaw = y;
+		sentPitch = x;
+		echoKnown = priorKnown = false;
+		ac.note(String.format(Locale.ROOT, "movement: still turned to %.1f, not %.1f", y, wasYaw));
+		return true;
+	}
+
+	/** How far a sideways push goes the way these keys walk with this yaw. */
+	private static double along(Input in, float yaw, double x, double z) {
+		double f = (in.forward() ? 1 : 0) - (in.backward() ? 1 : 0), l = (in.left() ? 1 : 0) - (in.right() ? 1 : 0), len = Math.sqrt(f * f + l * l);
+		if (len == 0) return 0;
+		double r = Math.toRadians(yaw), sin = Math.sin(r), cos = Math.cos(r);
+		return (x * (l * cos - f * sin) + z * (f * cos + l * sin)) / len;
+	}
+
+	/** Does this move fit the keys and rotation we go by now? Leaves the copy how it was. */
+	private boolean fits(SimPlayer s, Vec3 claimed, int must, int can, int boosts, boolean[] uses) {
+		boolean fit = false;
+		for (int k = can; k >= Math.max(must, used) && !fit; k--) {
+			for (int u = 0; u < uses.length && !fit; u++) {
+				s.load(base);
+				run(s, used, k, boosts, false, uses[u], SimPlayer.Fly.NONE, ac.clientSprinting, -1);
+				fit = offset(s, claimed) <= MATCH;
+			}
+		}
+		s.load(base);
+		return fit;
 	}
 
 	public Input input() {
@@ -382,14 +492,24 @@ public final class Movement {
 		return vehicles.move(p);
 	}
 
-	/** The server moved or pushed some entity: if it's our vehicle, its next moves are unsure for a bit. */
-	public void entityNudged(int id) {
-		vehicles.nudged(id);
+	/** End of a client tick. */
+	public void vehicleTick() {
+		vehicles.tickEnd();
 	}
 
-	public void vehicleCorrected() {
-		Entity v = ac.player().getRootVehicle();
-		if (v != ac.player()) vehicles.nudged(v.getId());
+	/** The server pushed some entity. If it's the one the player steers, that's how fast it goes from then on. */
+	public void entityPushed(int id, Vec3 v) {
+		vehicles.pushed(id, v);
+	}
+
+	/** The server put what the player rides somewhere else. */
+	public void vehicleCorrected(int id, Vec3 to) {
+		vehicles.corrected(id, to);
+	}
+
+	/** Let go of the jump key on an animal. */
+	public void rideJump(int power) {
+		vehicles.dash(power);
 	}
 
 	/**
@@ -452,11 +572,13 @@ public final class Movement {
 		gRelease = true;
 		refusedUntil = Math.min(refusedUntil, ac.clientTicks + 1);
 		ServerPlayer p = ac.player();
-		float strength = p.isUsingItem() ? EnchantmentHelper.getTridentSpinAttackStrength(p.getUseItem(), p) : 0;
-		if (strength > 0) {
-			// riptide: the client throws itself; we follow until it lands, but it can't go faster than the throw allows
+		// Riptide: the client throws itself, but only out of water or rain and only after holding the trident back. We follow
+		// until it lands, and it can't go faster than the throw allows.
+		// (we go by the ticks of its own game, a lag spike squeezes ours together)
+		long held = Math.max(p.getTicksUsingItem(), useStart < 0 ? 0 : ac.clientTicks - useStart);
+		if (ac.bed == null && held >= 8 && ac.guard.threw(p, pitch)) {
 			riptideUntil = ac.clientTicks + 60;
-			ripThrow = strength;
+			ripThrow = EnchantmentHelper.getTridentSpinAttackStrength(p.getUseItem(), p);
 		}
 	}
 
@@ -494,6 +616,12 @@ public final class Movement {
 		ghostOn = false;
 		ncTick = Long.MIN_VALUE;
 		int tseq = teleportSeq.containsKey(t.id()) ? teleportSeq.remove(t.id()) : Integer.MAX_VALUE;
+		// It got off before this teleport went out, so its client knows that too. Waiting for the answer to our ping let
+		// someone who holds that back fly around as if they were still riding.
+		if (tseq > rideSeq && tseq != Integer.MAX_VALUE && !ac.player().isPassenger()) {
+			rideStamp = -1;
+			riddenVehicle = -1;
+		}
 		advantage = 0;
 		altCount = 0;
 		if (sim == null || needsReset) {
@@ -530,7 +658,11 @@ public final class Movement {
 	public void velocitySent(Vec3 v, boolean explosion) {
 		// Any damage sends the player its speed again, fall damage too, and that's no push at all (0 sideways, 0.08
 		// down). Counting it as knockback took the room for a sudden stop away for 2 seconds: Movement after a fall.
-		if (explosion ? v.lengthSqr() > 1e-6 : v.y > 0 || v.x * v.x + v.z * v.z > 1e-4) pushSentTick = ac.clientTicks;
+		double side = v.x * v.x + v.z * v.z;
+		if (explosion ? v.lengthSqr() > 1e-6 : v.y > 0 || side > 1e-4) pushSentTick = ac.clientTicks;
+		// Burning right after a sprint jump sends a bit of that jump's speed (0.05 sideways). A real hit is 0.16 or more
+		// even in full netherite.
+		if (explosion ? v.lengthSqr() > 1e-6 : v.y > 0 || side > 0.01) knockSentTick = ac.clientTicks;
 		// a riptide throw can't go faster than it was going, plus any push like this one
 		ripKnock += v.length();
 		add(v, s -> {
@@ -660,7 +792,7 @@ public final class Movement {
 	}
 
 	private void selfPush(Vec3 v, Consumer<SimPlayer> apply, String what, double room) {
-		pushSentTick = ac.clientTicks;
+		pushSentTick = knockSentTick = ac.clientTicks;
 		ripKnock += v.length() + room;
 		add(v, apply, what, room);
 	}
@@ -760,9 +892,11 @@ public final class Movement {
 		if (riding) {
 			riddenVehicle = p.getVehicle();
 			rideStamp = ac.lag.stamp();
+			rideSeq = seq++;
 		} else if (p.getVehicle() == riddenVehicle) {
 			riddenVehicle = -1;
 			rideStamp = ac.lag.stamp();
+			rideSeq = seq++;
 		}
 	}
 
@@ -774,6 +908,12 @@ public final class Movement {
 	}
 
 	public void removed(IntList ids) {
+		if (riddenVehicle >= 0 && ids.contains(riddenVehicle)) {
+			// what it rode is gone (someone broke the boat)
+			riddenVehicle = -1;
+			rideStamp = ac.lag.stamp();
+			rideSeq = seq++;
+		}
 		if (rockets.isEmpty()) return;
 		for (int i = 0; i < ids.size(); i++) {
 			int[] r = rockets.get(ids.getInt(i));
@@ -860,6 +1000,33 @@ public final class Movement {
 		return ac.player().isPassenger() || rideStamp >= 0 || riddenVehicle >= 0;
 	}
 
+	/** The client surely knows whether it's riding. */
+	public boolean rideSettled() {
+		return rideStamp < 0;
+	}
+
+	/** It steers something that's up in the air with nothing under it. */
+	public boolean rideInAir() {
+		return vehicles.inAir();
+	}
+
+	/** Puts what it rides down on the ground. */
+	public void rideDown() {
+		vehicles.down();
+	}
+
+	/** Nothing holds it up, as far as its last packet and the server know. */
+	public boolean airborne() {
+		ServerPlayer p = ac.player();
+		return !p.onGround() && !p.onClimbable() && !p.isInWater() && !p.isInLava() && !p.isFallFlying() && !p.getAbilities().flying && !riding();
+	}
+
+	/** The other check put it back somewhere: this one starts over from there. */
+	public void startOver() {
+		needsReset = true;
+		ncTick = Long.MIN_VALUE;
+	}
+
 	/** True while we can't vouch for the player's position (reach checks wait then). */
 	public boolean following() {
 		return ac.awaitingTeleport() || riding() || !ac.clientLoaded;
@@ -874,7 +1041,7 @@ public final class Movement {
 
 	/** A new client player (join, respawn, other world): we don't know what it last sent. */
 	public void newClientPlayer() {
-		sentKnown = false;
+		sentKnown = echoKnown = priorKnown = false;
 		groundKnown = false;
 		// The new client player starts with full food (and can sprint) until the server sends the real food again.
 		// Without this, a hungry player who sprinted right after changing worlds got flagged for Keep Sprint.
@@ -988,6 +1155,11 @@ public final class Movement {
 		boolean shadow = ac.awaitingTeleport();
 		String why = followReason(pl, target);
 		if (!shadow && claimed != null && noChunk(pl, claimed, p, why)) return true;
+		if (!shadow && ac.bed == null) {
+			// when this check has to wait or starts over, the other one looks
+			boolean watch = why == null ? sim == null || needsReset || warmup > 0 : watched(why);
+			if (ac.guard.tick(claimed, watch, why == null, yaw, pitch)) return true;
+		}
 		if ("riptide".equals(why)) {
 			if (riptideBound(claimed)) return true;
 		} else {
@@ -995,9 +1167,9 @@ public final class Movement {
 			ripKnock = 0;
 		}
 		if (why != null) {
-			// While a game mode change is on its way it can still fall and get hurt, so a ground claim in mid-air
-			// doesn't end the fall (no flag, we don't follow it closely enough here for that).
-			if (saysGround && "game mode".equals(why) && !ac.mightBeCreative() && target != null && clientLast != null
+			// While a game mode change or a chunk is on its way, or a trident throws it, it can still fall and get hurt. So a
+			// ground claim in mid-air doesn't end the fall (no flag, we don't follow it closely enough here for that).
+			if (saysGround && watched(why) && !ac.mightBeCreative() && target != null && clientLast != null
 					&& nothingUnder(pl, target) && nothingUnder(pl, clientLast)) dev.wardenworks.anticheat.platform.Priv.setOnGround(p, false);
 			follow(pl, why);
 			return false;
@@ -1078,9 +1250,20 @@ public final class Movement {
 		boolean[] attacks = gAttackSprint ? new boolean[] {false, true} : new boolean[] {false};
 		SimPlayer.Fly[] flies = gFly == null ? new SimPlayer.Fly[] {SimPlayer.Fly.NONE}
 				: gFly ? new SimPlayer.Fly[] {SimPlayer.Fly.ON} : new SimPlayer.Fly[] {SimPlayer.Fly.OFF, SimPlayer.Fly.NONE};
-		boolean sprint = sprintFor(s);
 		plan.hungry = hungryForSure();
 		plan.trustCollision = trustCollision;
+		early = false;
+		if (claimed == null && untoldForward) {
+			// it stands still
+			input = told;
+			untoldForward = false;
+		}
+		if (!shadow && claimed != null) untold(s, claimed, p != null && p.hasRotation(), must, can, boostMin, uses);
+		boolean sprint = sprintFor(s);
+		// A sprint the client starts in water: a mod can have turned it on right after its last tick, and then it's
+		// swimming already this tick (so not slowed by sneaking either). The key only does that a tick later.
+		boolean[] earlies = gSprintStart && sprint && s.isInWater() ? new boolean[] {false, true} : new boolean[] {false};
+		boolean be = false;
 		double allow = allowance(pl, s, can);
 		if (warmup > 0) {
 			allow += warmup == WARMUP ? 4.0 : 0.5;
@@ -1113,6 +1296,8 @@ public final class Movement {
 						for (boolean use : uses) {
 							for (SimPlayer.Fly fly : flies) {
 							for (int jd : jumpDelays) {
+							for (boolean ea : earlies) {
+								early = ea;
 								if (tried > 0) s.load(from);
 								run(s, fromUsed, k, b, atk, use, fly, sprint, jd);
 								tried++;
@@ -1130,12 +1315,14 @@ public final class Movement {
 									bu = use;
 									bf = fly;
 									bj = jd;
+									be = ea;
 								}
 								if (off <= MATCH) {
 									exacts = keepExact(s, h, k, exacts, b, atk, use, fly, jd);
 									break thisK;
 								}
 								if (tried >= MAX_GUESSES) break outer;
+							}
 							}
 							}
 						}
@@ -1148,6 +1335,7 @@ public final class Movement {
 		if (exacts == 0 && !shadow && claimed != null && uses.length == 1 && uses[0] && useDropped < 0
 				&& pl.getUsedItemHand() == net.minecraft.world.InteractionHand.MAIN_HAND && ac.clientTicks - slotUnpaid >= SLOT_UNPAID_EVERY) {
 			lastWasBest = false;
+			early = be = false;
 			dropTry:
 			for (int h = 0; h < starts; h++) {
 				SimPlayer.State from = h == 0 ? base : alts[h - 1];
@@ -1197,6 +1385,7 @@ public final class Movement {
 			pUse = nextUse[pi];
 			pFly = nextFly[pi];
 			pJd = nextJd[pi];
+			early = nextEarly[pi];
 			SimPlayer.State[] order = new SimPlayer.State[nextAlts.length];
 			int[] ks = new int[nextAlts.length];
 			int n = 0;
@@ -1222,6 +1411,7 @@ public final class Movement {
 			pUse = bu;
 			pFly = bf;
 			pJd = bj;
+			early = be;
 			if (!lastWasBest) {
 				s.load(bestFrom);
 				run(s, pFrom, bk, bb, ba, bu, bf, sprint, bj);
@@ -1318,7 +1508,7 @@ public final class Movement {
 		// it only ever stops. Not after a push (that would be no knockback) or a hit.
 		// Another loses only its side speed, in the air a few ticks after letting go of the keys, and falls on like normal.
 		boolean sideStop = claimed != null && !bestFrom.onGround && !input.forward() && !input.backward() && !input.left() && !input.right();
-		if (!shadow && (claimed == null || sideStop) && bestOff > MATCH && ac.clientTicks - deadStopTick >= DEAD_STOP_EVERY && ac.clientTicks - pushSentTick > 40
+		if (!shadow && (claimed == null || sideStop) && bestOff > MATCH && ac.clientTicks - deadStopTick >= DEAD_STOP_EVERY && ac.clientTicks - knockSentTick > 40
 				&& ac.clientTicks - attackTick > 2 && !s.isInWater() && !s.isInLava() && !s.onClimbable() && !s.getAbilities().flying && !s.isFallFlying()) {
 			s.save(phaseTmp);
 			s.load(bestFrom);
@@ -1350,6 +1540,7 @@ public final class Movement {
 			s.save(ghost);
 			s.load(ghostTmp);
 		}
+		early = false;
 		Vec3 before = jumpedTo != null ? jumpedTo : new Vec3(bestFrom.x, bestFrom.y, bestFrom.z);
 		if (!shadow) tickStart = before;
 		double fromVy = bestFrom.delta.y;
@@ -1415,7 +1606,11 @@ public final class Movement {
 		trailAt = (trailAt + 1) % trail.length;
 		if (shadow) {
 			// waiting for the teleport: just follow
+			boolean landed = claimed != null && saysGround && !s.onGround() && claimed.y > pred.y + MATCH;
 			if (bestOff > MATCH) resync(claimed != null ? claimed : clientLast, pred, before, true, fromGround);
+			// It landed on something we don't have there. We only know Anti-ESP's fake floors around where the server has
+			// it, and that's the new spot already. The floor took its fall, and the teleport lets it keep the speed it has.
+			if (landed && s.getDeltaMovement().y < s.restSpeed()) s.setDeltaMovement(s.getDeltaMovement().x, s.restSpeed(), s.getDeltaMovement().z);
 			lastNote = "waiting for teleport";
 			return false;
 		}
@@ -1430,6 +1625,7 @@ public final class Movement {
 		// Chunks near it still on their way, but its own move only touched ones it surely has (see followReason). If
 		// the legit move would have reached one, a miss may be the client seeing air there: go along with it.
 		if (chunksNear && bestOff > MATCH && claimed != null && !ac.world.hasChunks(moveArea(pl, before, pred).minmax(moveArea(pl, before, claimed)))) {
+			if (ac.bed == null && ac.guard.again(claimed)) return true;
 			follow(pl, "chunks loading");
 			return false;
 		}
@@ -1452,6 +1648,7 @@ public final class Movement {
 			latePushLeft -= Math.min(latePushLeft, excess - with);
 			excess = with;
 		}
+		excess = Math.max(excess, tooOften(claimed, pred, before, exact));
 		checkedTicks++;
 		if (exact) exactTicks++;
 		boolean drop = false;
@@ -1496,6 +1693,7 @@ public final class Movement {
 				groundPos = safePos;
 				groundDelta = safeDelta;
 				groundTick = safeTick;
+				if (s.onGround()) ac.guard.stands(safePos);
 			}
 		}
 
@@ -1539,6 +1737,7 @@ public final class Movement {
 			if (n >= to) break;
 			if (n++ >= from) e.apply.accept(s);
 		}
+		if (early) s.setSprinting(true);
 		s.setYRot(yaw);
 		s.setXRot(pitch);
 		plan.keys = input;
@@ -1661,6 +1860,8 @@ public final class Movement {
 	private static final double AIR_FAST_SLACK = 0.01;
 	/** Client tick we last sent it knockback or an explosion push. */
 	private long pushSentTick = -1000;
+	/** The same, but only for one big enough to be knockback. */
+	private long knockSentTick = -1000;
 	/** Client tick a push it may have had was left out of our best guess (see where it's set), and the newest such push. */
 	private long latePushTick = -1000;
 	private int latePushSeq = -1;
@@ -1754,6 +1955,24 @@ public final class Movement {
 	private static final double MOB_PUSH = 0.06;
 	/** The most a push it may have by now throws it up, and how fast it went up or down when the tick started. */
 	private double blockPushUp, tickFromVy;
+
+	/** How far up and how much farther than it should have gone lately, with only that room to explain it. */
+	private double blocksUp, blocksFar;
+	private static final double BLOCKS_UP = 4, BLOCKS_FAR = 8;
+
+	/**
+	 * That room is for a step or two on blocks that just changed. Someone who keeps clicking blocks next to them has it
+	 * every tick, and could climb and run on that alone. Not while something throws them around (crystals, TNT).
+	 */
+	private double tooOften(@Nullable Vec3 claimed, Vec3 pred, Vec3 before, boolean exact) {
+		blocksUp = Math.max(0, blocksUp - 0.075);
+		blocksFar = Math.max(0, blocksFar - 0.2);
+		if (exact || !blockRoom || claimed == null || ac.clientTicks - pushSentTick <= 40) return 0;
+		double up = Math.min(claimed.y - pred.y, claimed.y - before.y), far = horizontal(claimed.subtract(before)) - horizontal(pred.subtract(before));
+		if (up > 0.05) blocksUp += up;
+		if (far > 0.05) blocksFar += far;
+		return Math.max(up > 0.05 && blocksUp > BLOCKS_UP ? up : 0, far > 0.05 && blocksFar > BLOCKS_FAR ? far : 0);
+	}
 
 	private double excess(@Nullable Vec3 claimed, Vec3 pred, Vec3 before, double off, double allow, double latePush) {
 		double r = excessOf(claimed, pred, before, off, allow, latePush);
@@ -1905,7 +2124,7 @@ public final class Movement {
 		if (under && !sim.onGround()) {
 			sim.setOnGround(true);
 			Vec3 w = sim.getDeltaMovement();
-			if (w.y < 0) sim.setDeltaMovement(w.x, -sim.gravity() * 0.98, w.z);
+			if (w.y < 0) sim.setDeltaMovement(w.x, sim.restSpeed(), w.z);
 		}
 		// Standing on something it can't be going up (only a bounce off slime or a bed does that). A move that came
 		// in under the allowance, like a block-high step, mustn't turn into upward speed for the next ticks.
@@ -1914,9 +2133,9 @@ public final class Movement {
 		// Nor falling faster than one tick of gravity: the floor stopped it (one that got lower under it, like soul sand
 		// where grass was, looked like a fall that goes on).
 		double vy = sim.getDeltaMovement().y;
-		if (under && (vy > 0 || vy < -sim.gravity() * 0.98 - 1e-6 && !sim.isInWater() && !sim.isInLava()) && !bump && !bouncy(sim)) {
+		if (under && (vy > 0 || vy < sim.restSpeed() - 1e-6) && !bump && !bouncy(sim)) {
 			Vec3 w = sim.getDeltaMovement();
-			sim.setDeltaMovement(w.x, -sim.gravity() * 0.98, w.z);
+			sim.setDeltaMovement(w.x, sim.restSpeed(), w.z);
 		}
 	}
 
@@ -2333,7 +2552,9 @@ public final class Movement {
 			useLive = null;
 			return new boolean[] {false, true};
 		}
-		if (server || ac.clientTicks - lastUsing < 40) return useStack.isEmpty() ? new boolean[] {false} : new boolean[] {false, true};
+		// it goes on using it, slowly, until our "not using" gets there: 7 seconds later on a very bad connection
+		boolean unheard = notUsingStamp >= 0 && !ac.lag.has(notUsingStamp);
+		if (server || unheard || ac.clientTicks - lastUsing < 40) return useStack.isEmpty() ? new boolean[] {false} : new boolean[] {false, true};
 		return new boolean[] {false};
 	}
 
@@ -2392,6 +2613,7 @@ public final class Movement {
 		nextUse[count] = use;
 		nextFly[count] = fly;
 		nextJd[count] = jd;
+		nextEarly[count] = early;
 		return count + 1;
 	}
 
@@ -2772,6 +2994,11 @@ public final class Movement {
 	private AABB moveArea(ServerPlayer pl, Vec3 from, Vec3 to) {
 		AABB a = pl.getBoundingBox().move(from.subtract(pl.position())).expandTowards(to.subtract(from));
 		return a.inflate(pl.isInWater() || pl.isInLava() || pl.level().containsAnyLiquid(a.inflate(1.0)) ? 1.0 : 0.05);
+	}
+
+	/** The exact check has to wait then, but that's no free pass. */
+	private static boolean watched(String why) {
+		return why.equals("riptide") || why.equals("chunks loading") || why.equals("game mode");
 	}
 
 	/** Reasons we can't predict right now and just accept what the client says. */

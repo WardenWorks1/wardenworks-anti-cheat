@@ -21,7 +21,9 @@ import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketType;
 import net.minecraft.network.protocol.PacketUtils;
+import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket;
 import net.minecraft.network.protocol.common.ClientboundPingPacket;
+import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
 import net.minecraft.network.protocol.common.ServerboundPongPacket;
 import net.minecraft.network.protocol.game.*;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
@@ -135,8 +137,9 @@ public final class NetHandler extends ChannelDuplexHandler {
 			if (l != null) {
 				long now = System.nanoTime();
 				if (state.count(now, AntiCheat.config.maxPacketsPerSecond) && Flood.tooMany(l, state)) return null;
-				if (packet instanceof ServerboundClientTickEndPacket) state.tickEnds.add(now);
+				if (packet instanceof ServerboundClientTickEndPacket) state.tickEnd(now);
 				else if (packet instanceof ServerboundPongPacket) state.pongs.add(now);
+				else if (packet instanceof ServerboundKeepAlivePacket k) state.keepAliveAnswered(k.getId());
 				else if (packet instanceof ServerboundCommandSuggestionPacket) {
 					// Paper handles these on the network thread: the limit is checked here for every server
 					AcPlayer a = ac;
@@ -221,6 +224,7 @@ public final class NetHandler extends ChannelDuplexHandler {
 		if (packet instanceof ClientboundPingPacket ping && ping.getId() == PLACEHOLDER) {
 			return new Packet<?>[] {new ClientboundPingPacket(nextPing(true))};
 		}
+		if (packet instanceof ClientboundKeepAlivePacket k) state.keepAliveSent(k.getId(), pingsOut);
 		// An end crystal gets a ping right before and right after it. The one before tells a hit on it that came before
 		// the client could have it (ID predict); the one after usually gets read with it, so a cheat that breaks it the
 		// moment it shows up answers that ping after the hit (see checks/Pvp). A totem pop gets one after it too, for auto

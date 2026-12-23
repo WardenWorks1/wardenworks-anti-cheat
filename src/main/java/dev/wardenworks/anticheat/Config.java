@@ -38,6 +38,8 @@ public final class Config {
 	public boolean setbacks = true;
 	public boolean cancelBadHits = true;
 	public boolean checkCreative = false;
+	public boolean bedrock = true;
+	public boolean otherVersions = true;
 	public int maxPing = 1000;
 	public int maxPacketsPerSecond = 1500;
 	public int tabCompletesPerSecond = 10;
@@ -152,6 +154,12 @@ public final class Config {
 				  // Check movement in creative mode too (creative players can fly, so it's off by default).
 				  "checkCreative": %s,
 
+				  // Check Bedrock players (phones, consoles) who join through Geyser too.
+				  "bedrock": %s,
+
+				  // Check Java players on another Minecraft version (ViaVersion) too.
+				  "otherVersions": %s,
+
 				  // Hits on where a target was longer ago than this (ms) don't count. Stops backtrack and blink.
 				  "maxPing": %d,
 
@@ -184,7 +192,7 @@ public final class Config {
 				  // Random id for this server, made automatically. Don't share it.
 				  "statsServerId": %s
 				}
-				""".formatted(enabled, silent, alerts, smart, setbacks, cancelBadHits, checkCreative, maxPing, maxPacketsPerSecond,
+				""".formatted(enabled, silent, alerts, smart, setbacks, cancelBadHits, checkCreative, bedrock, otherVersions, maxPing, maxPacketsPerSecond,
 				tabCompletesPerSecond, strings(disabledChecks), strings(silentChecks), punishJson(), strings(disabledWorlds),
 				stats, GSON.toJson(statsUrl), GSON.toJson(statsServerId));
 	}

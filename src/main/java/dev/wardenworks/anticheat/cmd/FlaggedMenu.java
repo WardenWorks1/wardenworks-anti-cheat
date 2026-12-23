@@ -303,7 +303,7 @@ public final class FlaggedMenu extends ChestMenu {
 		}
 		lore.add(Component.literal(top.toString()).withStyle(plain(ChatFormatting.DARK_AQUA)));
 		AcPlayer ac = AntiCheat.of(r.online);
-		if (ac != null) lore.add(gray("Ping: " + ac.lag.pingMs() + " ms"));
+		if (ac != null) lore.add(gray("Ping: " + ac.pingMs() + " ms"));
 		lore.add(Component.empty());
 		lore.add(Component.literal("Click: recent flags").withStyle(plain(ChatFormatting.DARK_GRAY)));
 		lore.add(Component.literal("Right-click: live info").withStyle(plain(ChatFormatting.DARK_GRAY)));

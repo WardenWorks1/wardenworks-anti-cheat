@@ -6,18 +6,22 @@ import net.minecraft.SharedConstants;
 import net.minecraft.server.level.ServerPlayer;
 import org.jetbrains.annotations.Nullable;
 
-/** Players we can't check: fake players, Bedrock players, other client versions. */
+/** Players the exact checks can't be used on: fake players, Bedrock players, other client versions. */
 final class Exempt {
 	private Exempt() {
 	}
 
+	/** Not a real client at all: nothing to check. */
 	static @Nullable String whyNotChecked(ServerPlayer p) {
-		if (p.getClass() != ServerPlayer.class) return "fake player (" + p.getClass().getSimpleName() + ")";
+		return p.getClass() == ServerPlayer.class ? null : "fake player (" + p.getClass().getSimpleName() + ")";
+	}
+
+	/** 0 for a Bedrock player, the protocol number for Java on another version than the server, -1 for everyone else. */
+	static int otherClient(ServerPlayer p) {
 		UUID id = p.getUUID();
-		if (bedrock(id)) return "Bedrock player";
+		if (bedrock(id)) return 0;
 		int v = protocol(id);
-		if (v > 0 && v != SharedConstants.getProtocolVersion()) return "other client version (protocol " + v + ")";
-		return null;
+		return v > 0 && v != SharedConstants.getProtocolVersion() ? v : -1;
 	}
 
 	static String clientInfo(AcPlayer ac) {

@@ -1,7 +1,9 @@
 package dev.wardenworks.anticheat.core;
 
+import dev.wardenworks.anticheat.checks.Bedrock;
 import dev.wardenworks.anticheat.checks.Blocks;
 import dev.wardenworks.anticheat.checks.Combat;
+import dev.wardenworks.anticheat.checks.Guard;
 import dev.wardenworks.anticheat.checks.InvMove;
 import dev.wardenworks.anticheat.checks.Pvp;
 import dev.wardenworks.anticheat.checks.Timer;
@@ -182,8 +184,12 @@ public final class AcPlayer {
 	private volatile boolean bypass;
 	private long bypassCheckedAt;
 	private final long joinedAt = System.currentTimeMillis();
-	/** Why this player isn't checked at all (fake player, Bedrock, other version), or null. */
-	public @Nullable String skipReason;
+	/** Why this player isn't checked at all (a fake player), or null. */
+	public final @Nullable String skipReason;
+	/** The checks for a Bedrock player or Java on another version, null for everyone else. The exact ones don't count for them. */
+	public final @Nullable Bedrock bed;
+	/** For everyone else: watches how they move while the exact check has to wait. */
+	public final Guard guard = new Guard(this);
 	/** A fake player (Carpet bot and such): no real client, nothing to check or ping. */
 	public final boolean fake;
 	private long pongFlaggedAt;
@@ -203,6 +209,8 @@ public final class AcPlayer {
 		// before 1.21.4 there's no "loaded" packet: the client plays as soon as it has the world
 		clientLoaded = !dev.wardenworks.anticheat.platform.V.LOADED_PACKET;
 		skipReason = Exempt.whyNotChecked(p);
+		int other = skipReason != null ? -1 : Exempt.otherClient(p);
+		bed = other < 0 ? null : new Bedrock(this, other);
 		fake = p.getClass() != ServerPlayer.class;
 	}
 
@@ -219,7 +227,7 @@ public final class AcPlayer {
 	}
 
 	void joined() {
-		LogFile.write(name() + " joined" + (skipReason != null ? " (not checked: " + skipReason + ")" : "") + " " + Exempt.clientInfo(this));
+		LogFile.write(name() + " joined" + (skipReason != null ? " (not checked: " + skipReason + ")" : bed == null ? "" : (bed.wanted() ? " (" : " (not checked: ") + bed.who() + ")") + " " + Exempt.clientInfo(this));
 	}
 
 	/** Gone: kicked or quit. Packets still in the pipe after that mean nothing. */
@@ -231,9 +239,14 @@ public final class AcPlayer {
 		movement.left();
 	}
 
-	/** Not checked at all right now: bypass permission, fake player, Bedrock, other version or a disabled world. */
+	/** The exact checks don't count right now: bypass permission, fake player, Bedrock, other version or a disabled world. */
 	public boolean exempt() {
-		if (skipReason != null || gone) return true;
+		return skipReason != null || bed != null || spared();
+	}
+
+	/** Gone, a bypass permission or a disabled world: no checks of any kind. */
+	public boolean spared() {
+		if (gone) return true;
 		long now = System.currentTimeMillis();
 		if (now - bypassCheckedAt > 5000) {
 			bypassCheckedAt = now;
@@ -351,8 +364,8 @@ public final class AcPlayer {
 
 	public String describe() {
 		ServerPlayer p = conn.player;
-		return String.format(Locale.ROOT, "ping %dms, pos %.3f %.3f %.3f, %s, tick %d, %s", lag.pingMs(), p.getX(), p.getY(), p.getZ(),
-				dev.wardenworks.anticheat.platform.V.id(p.level().dimension()), clientTicks, movement.describe());
+		return String.format(Locale.ROOT, "ping %dms, pos %.3f %.3f %.3f, %s, tick %d, %s", pingMs(), p.getX(), p.getY(), p.getZ(),
+				dev.wardenworks.anticheat.platform.V.id(p.level().dimension()), clientTicks, bed != null ? bed.describe() : movement.describe());
 	}
 
 	public void debugLine(String text) {
@@ -362,6 +375,11 @@ public final class AcPlayer {
 			ServerPlayer w = AntiCheat.server.getPlayerList().getPlayer(id);
 			if (w != null) w.sendSystemMessage(c, true);
 		}
+	}
+
+	/** In ms, -1 when we don't know. Geyser answers our pings itself, so for a Bedrock player it's the one Geyser has. */
+	public int pingMs() {
+		return bed != null && bed.ping() >= 0 ? bed.ping() : lag.pingMs();
 	}
 
 	public long onlineMillis() {
@@ -393,6 +411,8 @@ public final class AcPlayer {
 		screenSent();
 		respawnPending = true;
 		movement.newClientPlayer();
+		if (bed != null) bed.respawned();
+		else guard.respawned();
 		sprintKnown = false;
 		clientLoaded = !dev.wardenworks.anticheat.platform.V.LOADED_PACKET;
 		movement.respawned();
@@ -401,6 +421,8 @@ public final class AcPlayer {
 	/** End of every server tick. */
 	void endServerTick() {
 		if (fake) return;
+		if (bed != null) bed.serverTick();
+		else guard.serverTick();
 		world.endServerTick();
 		lag.endServerTick();
 		long waiting = lag.oldestWaitingMs();
@@ -408,7 +430,9 @@ public final class AcPlayer {
 		long now = System.currentTimeMillis();
 		if (waiting > 30_000 && System.nanoTime() - lastTickEndNanos < 2_000_000_000L && now - pongFlaggedAt > 30_000) {
 			pongFlaggedAt = now;
-			flag(Check.PONG, "Ping Spoof", 1, "no answer to a ping for " + waiting / 1000 + " s while still playing");
+			String why = "no answer to a ping for " + waiting / 1000 + " s while still playing";
+			if (bed == null) flag(Check.PONG, "Ping Spoof", 1, why);
+			else if (bed.tells()) bed.flagged(Check.PONG, "Ping Spoof", why);
 		}
 		movement.endServerTick();
 		Replay.tick(this);
@@ -426,6 +450,7 @@ public final class AcPlayer {
 	/** A tick end packet: the client finished a tick. */
 	public void tickEnd(long arrivedNanos) {
 		lastTickEndNanos = arrivedNanos;
+		if (bed == null || bed.tells()) lag.handled(net.handled());
 		smart.tickEnd(this);
 		if (group.swingOwed && !mightBeSpectator()) combat.noSwing();
 		if (group.moves == 0) movement.tickWithoutMove();
@@ -442,6 +467,9 @@ public final class AcPlayer {
 			notedUsing = using;
 			note(using ? "server started using " + conn.player.getUseItem().getItem() + " (" + conn.player.getUseItemRemainingTicks() + " ticks left)" : "server stopped using");
 		}
+		movement.vehicleTick();
+		if (bed != null) bed.tickEnd(arrivedNanos);
+		else guard.tickEnd(arrivedNanos);
 		clientTicks++;
 		group.reset();
 	}
@@ -639,6 +667,8 @@ public final class AcPlayer {
 		accepted = t;
 		expectEcho = true;
 		movement.teleportAccepted(t);
+		if (bed != null) bed.teleported();
+		else guard.teleported();
 	}
 
 	public void teleportSent(Teleport tp) {
@@ -651,6 +681,7 @@ public final class AcPlayer {
 			respawnTeleport = tp.id();
 		}
 		movement.teleportSent(tp);
+		if (bed != null) bed.teleportSent();
 	}
 
 	/** Who sent a teleport, for the flag log: the first caller outside the network code. */
@@ -668,7 +699,8 @@ public final class AcPlayer {
 
 	public void pong(ServerboundPongPacket p) {
 		long t = net.pollPong();
-		lag.pong(p.getId(), t);
+		if (bed != null) bed.pong(p.getId(), t);
+		else lag.pong(p.getId(), t);
 	}
 
 	public void loaded() {
@@ -698,6 +730,9 @@ public final class AcPlayer {
 			flag(Check.BADPACKETS, "Bad Rotation", 1, String.format(Locale.ROOT, "looked %.1f degrees up or down (max 90)", p.getXRot(0)));
 		}
 		if (!echo) {
+			// A real client sends no moves of its own before it has loaded. One that never said so still moves around, and
+			// the server believes it after 3 seconds.
+			if (!clientLoaded && p.hasPosition() && !awaitingTeleport() && !respawnPending) loaded();
 			group.moves++;
 			if (group.moveStart == null) group.moveStart = conn.player.position();
 			if (p.hasPosition()) {
@@ -753,7 +788,12 @@ public final class AcPlayer {
 				lateStage();
 				yield movement.startFallFlying();
 			}
-			case START_RIDING_JUMP, STOP_RIDING_JUMP -> {
+			case START_RIDING_JUMP -> {
+				lateStage();
+				movement.rideJump(p.getData());
+				yield false;
+			}
+			case STOP_RIDING_JUMP -> {
 				lateStage();
 				yield false;
 			}

@@ -414,6 +414,25 @@ public final class ClientWorld {
 		return unsureIn(box, false);
 	}
 
+	/**
+	 * Is a block touching this box one the server just changed, so the client may still have the old one? Not the ones
+	 * the client changed itself: it could say that about any spot.
+	 */
+	public boolean changingIn(AABB box) {
+		int x0 = (int) Math.floor(box.minX), y0 = (int) Math.floor(box.minY), z0 = (int) Math.floor(box.minZ);
+		int x1 = (int) Math.floor(box.maxX), y1 = (int) Math.floor(box.maxY), z1 = (int) Math.floor(box.maxZ);
+		if (dev.wardenworks.anticheat.platform.ChunkChanges.unsentIn(ac.player().level(), x0, y0, z0, x1, y1, z1)) return true;
+		if (pending.isEmpty() && unsent.isEmpty()) return false;
+		if ((long) (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 4096) return true;
+		for (int x = x0; x <= x1; x++)
+			for (int y = y0; y <= y1; y++)
+				for (int z = z0; z <= z1; z++) {
+					long k = BlockPos.asLong(x, y, z);
+					if (pending.containsKey(k) || unsent.containsKey(k)) return true;
+				}
+		return false;
+	}
+
 	/** Is any block touching this box unsure? */
 	public boolean unsureIn(AABB box) {
 		return unsureIn(box, true);

@@ -48,6 +48,7 @@ public final class Incoming {
 			}
 			ac.seen(packet);
 			ac.pvp.seen(packet);
+			if (ac.bed != null && ac.bed.before(packet)) return true;
 			return switch (packet) {
 				case ServerboundPongPacket p -> {
 					ac.pong(p);

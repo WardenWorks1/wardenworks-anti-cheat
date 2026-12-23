@@ -2,6 +2,7 @@ package dev.wardenworks.anticheat.net;
 
 import dev.wardenworks.anticheat.core.AcPlayer;
 import dev.wardenworks.anticheat.core.Check;
+import dev.wardenworks.anticheat.core.LogFile;
 import java.util.ArrayDeque;
 import net.minecraft.network.protocol.common.ClientboundPingPacket;
 
@@ -130,6 +131,7 @@ public final class Lag {
 			return true;
 		}
 		long[] p = null;
+		heldSince = 0;
 		skippedFrom = confirmed;
 		skippedTo = confirmed + skip;
 		for (int i = 0; i <= skip; i++) {
@@ -140,12 +142,43 @@ public final class Lag {
 		lastRttMs = ms;
 		rttMs = rttMs < 0 ? ms : rttMs * 0.8 + ms * 0.2;
 		ac.timer.answered(p[1]);
+		if (ac.bed != null) ac.bed.answered(p[1]);
+		else ac.guard.answered(p[1]);
 		ac.confirmedUpTo(confirmed);
 		return true;
 	}
 
+	/** Since when we go on without its answers (System.nanoTime), 0 when it gives them. */
+	private long heldSince;
+
+	/**
+	 * It surely handled this many of our pings a while ago (see ConnState), and a real client answers each one right then.
+	 * One that keeps the answers to itself wants us to think that nothing we sent got there yet: no knockback, not off the
+	 * boat, no new game mode. It got there, so it counts.
+	 */
+	public void handled(int pings) {
+		long[] p = pending.peek();
+		long now = System.nanoTime();
+		// (a single one can get lost on the way there)
+		if (pings - confirmed < 3 || p == null || now - p[1] < 3_000_000_000L) return;
+		if (heldSince == 0) {
+			heldSince = now;
+			LogFile.write(ac.name() + " doesn't answer our pings (it has them): going on without the answers");
+		}
+		skippedFrom = confirmed;
+		while (p != null && p[0] < pings) {
+			pending.poll();
+			confirmed++;
+			ac.timer.answered(p[1]);
+			p = pending.peek();
+		}
+		skippedTo = confirmed;
+		ac.confirmedUpTo(confirmed);
+	}
+
 	/** How long the oldest unanswered ping has been waiting, in ms. 0 if none. */
 	public long oldestWaitingMs() {
+		if (heldSince != 0) return (System.nanoTime() - heldSince) / 1_000_000L + 3000;
 		long[] p = pending.peek();
 		return p == null ? 0 : (System.nanoTime() - p[1]) / 1_000_000L;
 	}

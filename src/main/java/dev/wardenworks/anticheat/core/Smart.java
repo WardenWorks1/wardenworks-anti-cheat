@@ -114,6 +114,8 @@ public final class Smart {
 	/** When it last said it was on the ground, -1 before we know. */
 	private long groundTick = -1;
 	private double usualPing = -1;
+	/** On Bedrock or another version of Java. */
+	private boolean translated;
 
 	/** What staff heard lately: the name, how sure it was and when. */
 	private final Map<String, long[]> told = new HashMap<>();
@@ -124,7 +126,7 @@ public final class Smart {
 	// ------------------------------------------------------------ what the player does
 
 	private static boolean on(AcPlayer ac) {
-		return AntiCheat.config.smart && !ac.fake && ac.skipReason == null;
+		return AntiCheat.config.smart && !ac.fake && ac.skipReason == null && (ac.bed == null || ac.bed.wanted());
 	}
 
 	/** Every packet, before anything is done with it. */
@@ -216,7 +218,7 @@ public final class Smart {
 	/** The client finished a tick. */
 	void tickEnd(AcPlayer ac) {
 		if (!on(ac)) return;
-		int ping = ac.lag.pingMs();
+		int ping = ac.pingMs();
 		// slow, so a spike stands out against it
 		if (ping > 0) usualPing = usualPing < 0 ? ping : usualPing + (ping - usualPing) * 0.004;
 		try {
@@ -256,7 +258,8 @@ public final class Smart {
 		if (!on(ac)) return null;
 		try {
 			now = ac.clientTicks;
-			int ping = ac.lag.pingMs();
+			int ping = ac.pingMs();
+			translated = ac.bed != null;
 			String lag = AntiCheat.froze() ? "the server froze for a moment"
 					: usualPing > 0 && ping > usualPing * 2 && ping - usualPing > 100 ? "their ping jumped to " + ping
 					: ac.onlineMillis() < 10_000 ? "they just joined" : null;
@@ -301,7 +304,8 @@ public final class Smart {
 	 */
 	private Judged judge(Check c, Group g, String type, long ms, @Nullable String lag) {
 		boolean generic = GENERIC.contains(type);
-		Pattern p = pattern(c, g, type, generic);
+		// how someone clicks and turns gets here through Geyser or ViaVersion first, so that says nothing
+		Pattern p = translated ? null : pattern(c, g, type, generic);
 		String name = p != null && generic ? p.name : type;
 
 		int times = 0;
@@ -579,9 +583,9 @@ public final class Smart {
 			"Scaffold", "Ghost Hand", "Wrong Side", "Air Place", "Block Reach", "No Entity Trace", "No Mining Trace", "Inventory Click");
 	/** Named after a fight even when it was the packets that were wrong. */
 	private static final Set<String> FIGHTING = Set.of("Kill Aura", "Auto Block", "Auto Crystal", "Anchor Macro", "Criticals", "Mace Damage", "Arrow Damage", "Attribute Swap");
-	private static final Set<String> UP = Set.of("Fly", "Hover", "Glide", "Air Jump", "High Jump", "Air Stop", "Elytra Fly", "Fly Speed", "Boat Fly", "Vehicle Fly");
+	private static final Set<String> UP = Set.of("Fly", "Hover", "Glide", "Air Jump", "High Jump", "Air Stop", "Elytra Fly", "Fly Speed", "Boat Fly", "Vehicle Fly", "Lag Fly");
 	private static final Set<String> FAST = Set.of("Speed", "Air Speed", "Bhop", "No Slow", "Keep Sprint", "Omni Sprint", "Anti Slowness", "Fast Swim", "Elytra Speed",
-			"Boat Speed", "Long Jump", "Jesus", "Trident Boost");
+			"Boat Speed", "Vehicle Speed", "Long Jump", "Jesus", "Trident Boost");
 
 	/** What each one means, said after "They", for flags where counting says nothing more. */
 	static final Map<String, String> MEANING = Map.ofEntries(
@@ -625,6 +629,8 @@ public final class Smart {
 			Map.entry("Boat Fly", "flew a boat"),
 			Map.entry("Boat Speed", "drove a boat too fast"),
 			Map.entry("Vehicle Fly", "flew what they ride"),
+			Map.entry("Vehicle Speed", "rode faster than that animal goes"),
+			Map.entry("Lag Fly", "held their game back in mid-air to fall slower"),
 			Map.entry("Entity Control", "steered something you can't steer"),
 			Map.entry("Timer", "ran the game faster than normal"),
 			Map.entry("Blink", "held their moves back and sent them all at once"),

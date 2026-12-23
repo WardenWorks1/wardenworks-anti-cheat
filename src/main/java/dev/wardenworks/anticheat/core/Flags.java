@@ -69,7 +69,7 @@ public final class Flags {
 
 	public static boolean flag(AcPlayer ac, Check c, String type, double weight, String detail) {
 		Config cfg = AntiCheat.config;
-		if (!cfg.enabled || !cfg.on(c.id) || (c == Check.FLOOD ? ac.fake : ac.exempt())) return false;
+		if (!cfg.enabled || !cfg.on(c.id) || (c == Check.FLOOD ? ac.fake : ac.bed != null && ac.bed.flagging() ? !ac.bed.on() : ac.exempt())) return false;
 		double before = ac.vl(c);
 		double after = before + weight;
 		ac.setVl(c, after);

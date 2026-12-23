@@ -505,7 +505,7 @@ public final class Blocks {
 	 * know yet that the server took Haste away, gave it Mining Fatigue, or that the tool it swapped to has a lower
 	 * efficiency. 1 when it knows it all.
 	 */
-	private double boost(BlockPos pos, long since) {
+	double boost(BlockPos pos, long since) {
 		ServerPlayer pl = ac.player();
 		double has = hasteNow(), b = (1 + 0.2 * haste.best(since, has)) / (1 + 0.2 * has);
 		var f = pl.getEffect(dev.wardenworks.anticheat.platform.Fx.MINING_FATIGUE);
@@ -541,7 +541,7 @@ public final class Blocks {
 	}
 
 	/** The client's break speed per tick, at its best (on the ground). */
-	private float rate(BlockPos pos) {
+	float rate(BlockPos pos) {
 		ServerPlayer pl = ac.player();
 		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
 		BlockState s = level.getBlockState(pos);
@@ -618,7 +618,7 @@ public final class Blocks {
 	}
 
 	/** Gives the client the real blocks back and confirms its action, so nothing is left half done. */
-	private boolean refuse(BlockPos pos, int sequence, Direction face) {
+	boolean refuse(BlockPos pos, int sequence, Direction face) {
 		ServerPlayer pl = ac.player();
 		ServerLevel level = dev.wardenworks.anticheat.platform.V.level(pl);
 		ac.note("refused " + pos.toShortString() + " #" + sequence + " (" + StackWalker.getInstance().walk(f -> f.skip(1).findFirst().map(x -> "line " + x.getLineNumber()).orElse("?")) + ")");
@@ -718,6 +718,17 @@ public final class Blocks {
 		}
 	}
 
+	/**
+	 * The box without its outer {@code margin}, or null for a very thin one like a carpet or the edge under a hopper's
+	 * bowl. (deflate turns a box thinner than twice that inside out, so a thin one came out bigger than it was: looking
+	 * along under a row of hoppers counted as a wall and flagged Ghost Hand.)
+	 */
+	static @org.jetbrains.annotations.Nullable AABB core(AABB b, double margin) {
+		double x = b.getXsize(), y = b.getYsize(), z = b.getZsize();
+		if (Math.min(x, Math.min(y, z)) < 0.1) return null;
+		return b.inflate(-Math.min(margin, x * 0.4), -Math.min(margin, y * 0.4), -Math.min(margin, z * 0.4));
+	}
+
 	/** Every eye's straight line to the clicked spot goes through one of these walls. */
 	private static boolean behindWall(Vec3[] eyes, Vec3 at, java.util.List<AABB> walls) {
 		if (walls.isEmpty()) return false;
@@ -797,8 +808,8 @@ public final class Blocks {
 					for (AABB b : outline(st, level, m, ctx).toAabbs()) {
 						// The look ray has to go well into a wall to count. Just clipping a corner or an edge (0.02 did)
 						// flagged legit clicks: the client's eye can be a hair off from ours. Ghost hand goes right through.
-						AABB small = b.move(m).deflate(0.08);
-						if (small.getXsize() > 0 && small.getYsize() > 0 && small.getZsize() > 0) out.add(small);
+						AABB small = core(b.move(m), 0.08);
+						if (small != null) out.add(small);
 					}
 				}
 		return out;

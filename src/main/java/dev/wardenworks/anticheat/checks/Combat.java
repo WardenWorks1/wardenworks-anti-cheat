@@ -384,7 +384,8 @@ public final class Combat {
 				if (t < 0) continue;
 				aimed = true;
 				bestEntry = Math.min(bestEntry, t);
-				if (push > 0 || !blocked(eye, d, t - EPS)) {
+				// (well into a block, like everywhere else: only grazing the edge of one isn't a hit through it)
+				if (push > 0 || !blocked(eye, d, t - EPS, null, 0.05)) {
 					clear = true;
 					break look;
 				}
@@ -521,15 +522,8 @@ public final class Combat {
 
 	/**
 	 * Is there a block in the way before distance maxT? Only blocks you collide with count (so grass, flowers and
-	 * cobwebs never do), and the ray has to hit their outline like the client's own pick does.
-	 */
-	boolean blocked(Vec3 eye, Vec3 dir, double maxT) {
-		return blocked(eye, dir, maxT, null, 0);
-	}
-
-	/**
-	 * Same, never counting the block at {@code skip}, and only when the ray goes well into a block (by
-	 * {@code margin}), so grazing a corner doesn't count.
+	 * cobwebs never do), and the ray has to hit their outline like the client's own pick does. Never counts the block
+	 * at {@code skip}, and only when the ray goes well into a block (by {@code margin}), so grazing a corner doesn't.
 	 */
 	boolean blocked(Vec3 eye, Vec3 dir, double maxT, @Nullable BlockPos skip, double margin) {
 		if (maxT <= 0) return false;
@@ -577,7 +571,8 @@ public final class Combat {
 	}
 
 	private boolean solidHit(ServerLevel level, BlockPos pos, CollisionContext ctx, Vec3 from, Vec3 to, double margin) {
-		if (!level.isLoaded(pos) || ac.world.unsure(pos)) return false;
+		// (one that only just changed can still be the old one on their screen, same as for clicks)
+		if (!level.isLoaded(pos) || ac.world.unsure(pos) || ac.world.settled(pos)) return false;
 		BlockState s = level.getBlockState(pos);
 		if (s.isAir() || s.getCollisionShape(level, pos, ctx).isEmpty()) return false;
 		// their outline depends on what the player holds, which can change this tick
@@ -586,8 +581,8 @@ public final class Combat {
 		if (outline.isEmpty()) return false;
 		if (margin > 0) {
 			for (AABB b : outline.toAabbs()) {
-				AABB small = b.move(pos).deflate(margin);
-				if (small.getXsize() > 0 && small.getYsize() > 0 && small.getZsize() > 0 && small.clip(from, to).isPresent()) return true;
+				AABB small = Blocks.core(b.move(pos), margin);
+				if (small != null && small.clip(from, to).isPresent()) return true;
 			}
 			return false;
 		}

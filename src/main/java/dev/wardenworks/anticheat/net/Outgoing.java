@@ -101,12 +101,16 @@ public final class Outgoing {
 				if (dev.wardenworks.anticheat.platform.V.motionId(m) == self) {
 					// NetHandler sent a ping right before, so we know the client can't have it before that pong
 					ac.movement.velocitySent(dev.wardenworks.anticheat.platform.V.motion(m), false);
+					if (ac.bed != null) ac.bed.pushed(dev.wardenworks.anticheat.platform.V.motion(m), false);
+					else ac.guard.pushed(dev.wardenworks.anticheat.platform.V.motion(m), false);
 				} else {
-					ac.movement.entityNudged(dev.wardenworks.anticheat.platform.V.motionId(m));
+					ac.movement.entityPushed(dev.wardenworks.anticheat.platform.V.motionId(m), dev.wardenworks.anticheat.platform.V.motion(m));
 				}
 			}
 			case ClientboundExplodePacket e -> e.playerKnockback().ifPresent(v -> {
 				ac.movement.velocitySent(v, true);
+				if (ac.bed != null) ac.bed.pushed(v, true);
+				else ac.guard.pushed(v, true);
 			});
 			case ClientboundAddEntityPacket a -> {
 				ac.entities.add(a);
@@ -115,7 +119,12 @@ public final class Outgoing {
 			case net.minecraft.network.protocol.game.ClientboundBlockEventPacket e -> {
 				if (e.getBlock() instanceof net.minecraft.world.level.block.ShulkerBoxBlock) ac.movement.lidMoving(e.getPos());
 			}
-			case net.minecraft.network.protocol.game.ClientboundEntityEventPacket e -> ac.movement.entityEvent(dev.wardenworks.anticheat.platform.Priv.entityId(e), e.getEventId());
+			case net.minecraft.network.protocol.game.ClientboundEntityEventPacket e -> {
+				int id = dev.wardenworks.anticheat.platform.Priv.entityId(e);
+				ac.movement.entityEvent(id, e.getEventId());
+				if (ac.bed != null) ac.bed.entityEvent(id, e.getEventId());
+				else ac.guard.entityEvent(id, e.getEventId());
+			}
 			case ClientboundRemoveEntitiesPacket r -> {
 				ac.entities.remove(r.getEntityIds());
 				ac.movement.removed(r.getEntityIds());
@@ -124,6 +133,11 @@ public final class Outgoing {
 			case ClientboundTeleportEntityPacket t -> {
 				// the client applies it to its own player too, rotation and all (ClientPacketListener.handleTeleportEntity)
 				if (t.id() == self) ac.invMove.turnSent();
+				else if (t.id() == ac.player().getRootVehicle().getId()) {
+					// what it rides goes there too, with this speed
+					ac.movement.vehicleCorrected(t.id(), ac.player().getRootVehicle().position());
+					ac.movement.entityPushed(t.id(), t.change().deltaMovement());
+				}
 				ac.entities.teleport(t);
 			}
 			case net.minecraft.network.protocol.game.ClientboundPlayerLookAtPacket l -> ac.invMove.turnSent();
@@ -203,7 +217,11 @@ public final class Outgoing {
 			//#else
 			case net.minecraft.network.protocol.game.ClientboundHorseScreenOpenPacket o -> ac.menuOpened(o.getContainerId());
 			//#endif
-			case net.minecraft.network.protocol.game.ClientboundMoveVehiclePacket v -> ac.movement.vehicleCorrected();
+			//#if MC >= 1.21.4
+			case net.minecraft.network.protocol.game.ClientboundMoveVehiclePacket v -> ac.movement.vehicleCorrected(ac.player().getRootVehicle().getId(), v.position());
+			//#else
+			case net.minecraft.network.protocol.game.ClientboundMoveVehiclePacket v -> ac.movement.vehicleCorrected(ac.player().getRootVehicle().getId(), new net.minecraft.world.phys.Vec3(v.getX(), v.getY(), v.getZ()));
+			//#endif
 			case ClientboundTickingStatePacket t -> ac.timer.tickRateSent(t.tickRate(), t.isFrozen());
 			case ClientboundBlockUpdatePacket b -> {
 				ac.world.block(b.getPos(), b.getBlockState());

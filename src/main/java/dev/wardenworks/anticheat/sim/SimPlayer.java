@@ -790,6 +790,18 @@ public final class SimPlayer extends Player {
 		return getEffectiveGravity();
 	}
 
+	/**
+	 * How fast it goes down at the end of a tick in which a floor stopped it. In lava and water that's a lot slower
+	 * than in the air: with the air speed there, a teleport right after landing on a floor under lava flagged Hover.
+	 */
+	double restSpeed() {
+		double g = getEffectiveGravity();
+		double sink = isSprinting() ? 0 : g / 16;
+		if (isInWater()) return -sink;
+		if (isInLava()) return -g / 4 - (getFluidHeight(FluidTags.LAVA) <= getFluidJumpThreshold() ? sink : 0);
+		return -g * 0.98;
+	}
+
 	void setJumpDelay(int d) {
 		dev.wardenworks.anticheat.platform.Priv.setNoJumpDelay(this, d);
 	}

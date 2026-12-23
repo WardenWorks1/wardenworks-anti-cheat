@@ -144,8 +144,8 @@ public final class AntiCheatCommand {
 		AcPlayer ac = AntiCheat.of(p);
 		if (ac == null) return;
 		Map<String, String> l = new LinkedHashMap<>();
-		l.put("checked", ac.skipReason != null ? "no, " + ac.skipReason : ac.exempt() ? "no (bypass or disabled world)" : "yes");
-		l.put("ping", ac.lag.pingMs() + " ms");
+		l.put("checked", ac.skipReason != null ? "no, " + ac.skipReason : ac.bed != null && !ac.bed.wanted() ? "no, a " + ac.bed.who() + ", and those are off in the config" : ac.spared() ? "no (bypass or disabled world)" : ac.bed != null ? "yes, as a " + ac.bed.who() : "yes");
+		l.put("ping", ac.pingMs() + " ms");
 		l.put("online", ac.onlineMillis() / 60000 + " min, " + ac.clientTicks + " client ticks");
 		StringBuilder v = new StringBuilder();
 		for (Check ch : Check.values()) {
@@ -155,7 +155,7 @@ public final class AntiCheatCommand {
 		l.put("violations", v.isEmpty() ? "none" : v.toString());
 		var kept = dev.wardenworks.anticheat.core.FlagHistory.get(p.getUUID());
 		if (AntiCheat.config.smart && kept != null && !kept.looks.isEmpty()) l.put("guess", kept.looks);
-		String m = ac.movement.describe();
+		String m = ac.bed != null ? ac.bed.describe() : ac.movement.describe();
 		if (!m.isEmpty()) l.put("movement", m.replaceFirst("^, ", ""));
 		l.put("log", LogFile.folder());
 		send(sender, p.getScoreboardName(), l);
