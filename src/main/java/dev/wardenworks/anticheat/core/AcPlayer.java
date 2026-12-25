@@ -2,6 +2,7 @@ package dev.wardenworks.anticheat.core;
 
 import dev.wardenworks.anticheat.checks.Bedrock;
 import dev.wardenworks.anticheat.checks.Blocks;
+import dev.wardenworks.anticheat.checks.Bots;
 import dev.wardenworks.anticheat.checks.Combat;
 import dev.wardenworks.anticheat.checks.Guard;
 import dev.wardenworks.anticheat.checks.InvMove;
@@ -54,6 +55,8 @@ public final class AcPlayer {
 	public final Blocks blocks = new Blocks(this);
 	public final InvMove invMove = new InvMove(this);
 	public final Pvp pvp = new Pvp(this);
+	/** Baritone, area miners, printers: something else plays for them. */
+	public final Bots bots = new Bots(this);
 	/** Its last 20 seconds, for /anticheat replay. */
 	public final Replay.Track replay = new Replay.Track();
 	/** What its flags look like, in plain words. */
@@ -183,6 +186,8 @@ public final class AcPlayer {
 	public final List<UUID> debugWatchers = new ArrayList<>(1);
 	private volatile boolean bypass;
 	private long bypassCheckedAt;
+	/** Their F3 screen leaves out the coordinates right now (the reducedDebugInfo gamerule, or a plugin). */
+	public boolean reducedInfo;
 	private final long joinedAt = System.currentTimeMillis();
 	/** Why this player isn't checked at all (a fake player), or null. */
 	public final @Nullable String skipReason;
@@ -235,6 +240,7 @@ public final class AcPlayer {
 	}
 
 	void joined() {
+		bots.joined();
 		LogFile.write(name() + " joined" + (skipReason != null ? " (not checked: " + skipReason + ")" : bed == null ? "" : (bed.wanted() ? " (" : " (not checked: ") + bed.who() + ")") + " " + Exempt.clientInfo(this));
 	}
 
@@ -243,6 +249,7 @@ public final class AcPlayer {
 
 	void left() {
 		Replay.left(this);
+		bots.left();
 		gone = true;
 		movement.left();
 	}
@@ -414,7 +421,7 @@ public final class AcPlayer {
 		Teleport first = teleports.peek();
 		if (first != null && confirmed - first.stamp() > 1 && first.id() != skippedTeleport) {
 			skippedTeleport = first.id();
-			flag(Check.BADPACKETS, "No Teleport", 1, "answered pings sent after teleport #" + first.id() + " but never took it");
+			skips = flag(Check.BADPACKETS, "No Teleport", 1, "answered pings sent after teleport #" + first.id() + " but never took it");
 		}
 		gameMode.settle(confirmed);
 		abilities.settle(confirmed);
@@ -435,6 +442,7 @@ public final class AcPlayer {
 		sprintKnown = false;
 		clientLoaded = !dev.wardenworks.anticheat.platform.V.LOADED_PACKET;
 		movement.respawned();
+		bots.respawned();
 	}
 
 	/** End of every server tick. */
@@ -481,6 +489,7 @@ public final class AcPlayer {
 		boolean idle = still && group.acted == null && group.used == null && group.attackTarget == -1 && !group.clicked && !blocks.digging();
 		timer.tickEnd(arrivedNanos, idle);
 		blocks.tickEnd();
+		if (bed == null || bed.ticksItself()) bots.tick();
 		combat.tickEnd();
 		pvp.tickEnd();
 		boolean using = conn.player.isUsingItem();
@@ -507,6 +516,15 @@ public final class AcPlayer {
 	/** Where the client had itself at the end of its last tick. */
 	private @Nullable Vec3 tickSpot;
 	private int skippedTeleport = Integer.MIN_VALUE;
+	private boolean skips;
+
+	/**
+	 * It has a teleport for sure, never took it and got flagged for that. The checks wait while a teleport is on its way, so
+	 * until it takes it nothing it hits or digs counts.
+	 */
+	public boolean skipsTeleport() {
+		return skips && !teleports.isEmpty() && teleports.peek().id() == skippedTeleport;
+	}
 
 	/** True if the client might be in spectator mode right now. */
 	public boolean mightBeSpectator() {
@@ -699,6 +717,7 @@ public final class AcPlayer {
 		movement.teleportAccepted(t);
 		if (bed != null) bed.teleported();
 		else guard.teleported();
+		bots.teleported();
 	}
 
 	public void teleportSent(Teleport tp) {
@@ -738,15 +757,24 @@ public final class AcPlayer {
 		movement.loaded();
 	}
 
+	/**
+	 * It digs, clicks a block or hits something. A real client only does that once it has loaded, so one that never said so has
+	 * by now. The server believes it after 3 seconds, and what waits for it (reach, where it looks) would let it do anything.
+	 */
+	public void acts() {
+		if (!clientLoaded && !awaitingTeleport() && !respawnPending && dev.wardenworks.anticheat.platform.V.loaded(conn.player)) loaded();
+	}
+
 	/** A movement packet. Returns true to drop it (a setback was sent instead). */
 	public boolean move(ServerboundMovePlayerPacket p) {
-		boolean echo = false;
+		boolean echo = false, turned = false;
 		if (expectEcho) {
 			expectEcho = false;
 			echo = p instanceof ServerboundMovePlayerPacket.PosRot && !p.isOnGround() && !p.horizontalCollision();
+			turned = echo && accepted != null && setsLook(accepted);
 		} else if (rotationEchoes > 0 && p instanceof ServerboundMovePlayerPacket.Rot && !p.isOnGround() && !p.horizontalCollision()) {
 			rotationEchoes--;
-			echo = true;
+			echo = turned = true;
 		}
 		if (echo && accepted != null && !conn.player.isPassenger() && !movement.riding()
 				&& !accepted.relatives().contains(Relative.Y_ROT) && !accepted.relatives().contains(Relative.X_ROT)) {
@@ -780,7 +808,16 @@ public final class AcPlayer {
 			if (group.moves >= 2 && movement.sameSpot(p) && (group.extraRefused || p.isOnGround() == conn.player.onGround())) return group.extraRefused;
 		}
 		invMove.moved(p, echo);
-		return movement.move(p, echo);
+		boolean drop = movement.move(p, echo);
+		if (turned) bots.turned();
+		// (before 1.21.2 a move is the only sign of a tick)
+		else if (!echo && bed != null && !bed.ticksItself()) bots.tick();
+		return drop;
+	}
+
+	/** Does this teleport change where they look? */
+	private static boolean setsLook(Teleport t) {
+		return !t.relatives().contains(Relative.Y_ROT) || !t.relatives().contains(Relative.X_ROT) || t.change().yRot() != 0 || t.change().xRot() != 0;
 	}
 
 	/**

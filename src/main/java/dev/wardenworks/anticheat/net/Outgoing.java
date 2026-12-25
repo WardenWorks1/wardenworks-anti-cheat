@@ -32,6 +32,7 @@ import net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket;
 import net.minecraft.network.protocol.game.ClientboundUpdateMobEffectPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.world.entity.EntityEvent;
 import net.minecraft.world.level.GameType;
 
 /**
@@ -83,6 +84,7 @@ public final class Outgoing {
 				}
 			}
 			case ClientboundLoginPacket p -> {
+				ac.reducedInfo = p.reducedDebugInfo();
 				ac.gameMode.sent(p.commonPlayerSpawnInfo().gameType(), ac.lag.stamp());
 				ac.respawnSent();
 			}
@@ -121,6 +123,7 @@ public final class Outgoing {
 			}
 			case net.minecraft.network.protocol.game.ClientboundEntityEventPacket e -> {
 				int id = dev.wardenworks.anticheat.platform.Priv.entityId(e);
+				if (id == self && (e.getEventId() == EntityEvent.REDUCED_DEBUG_INFO || e.getEventId() == EntityEvent.FULL_DEBUG_INFO)) ac.reducedInfo = e.getEventId() == EntityEvent.REDUCED_DEBUG_INFO;
 				ac.movement.entityEvent(id, e.getEventId());
 				if (ac.bed != null) ac.bed.entityEvent(id, e.getEventId());
 				else ac.guard.entityEvent(id, e.getEventId());

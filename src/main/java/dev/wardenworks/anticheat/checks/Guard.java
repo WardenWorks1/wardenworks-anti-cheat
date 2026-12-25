@@ -97,6 +97,7 @@ public final class Guard extends Loose {
 		forgetHold();
 		pushes.clear();
 		spinUntil = 0;
+		moving();
 		moves.reset(0.42, 0.4);
 	}
 
@@ -131,7 +132,11 @@ public final class Guard extends Loose {
 		if (exact) {
 			moves.track(d.y, Math.hypot(d.x, d.z));
 			forgetHold();
-		} else trust(d, 1, ac.player().isFallFlying());
+			moving();
+		} else {
+			trust(d, 1, ac.player().isFallFlying());
+			if (!ac.clientLoaded) waits(ac.player(), 0);
+		}
 		return false;
 	}
 
@@ -161,9 +166,10 @@ public final class Guard extends Loose {
 		// (before 1.21.4 a client stands still until it has the chunk it's in)
 		if (s.missing && !V.LOADED_PACKET && d.lengthSqr() < 1e-8) {
 			pos = to;
-			moves.rest();
+			waits(pl, 0);
 			return false;
 		}
+		moving();
 		hold(s, d.y, 1);
 		fill(pl, s, d, 1);
 		String type = moves.step(step);
@@ -172,7 +178,7 @@ public final class Guard extends Loose {
 			if (s.ground && !s.odd && moves.clean() && Math.abs(d.y) < 0.01) stands(to);
 			return false;
 		}
-		if (told(pl, type, to, d)) {
+		if (told(pl, type, to, d, ac.movement.saysGround())) {
 			pos = to;
 			return false;
 		}

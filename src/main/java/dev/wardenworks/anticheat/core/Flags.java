@@ -32,7 +32,7 @@ public final class Flags {
 		int count;
 		String detail;
 		/** What it looks like, when staff should hear that now. */
-		String looks;
+		Says looks;
 		double vl;
 		long firstTick;
 
@@ -82,9 +82,12 @@ public final class Flags {
 		LogFile.write((quiet ? "[silent] " : "") + name + " failed " + label(c, type) + " (vl " + fmt(after) + "): " + detail + " | " + ac.describe());
 		boolean punish = false;
 		if (!quiet) for (Config.Punish p : cfg.punish) punish |= reached(p, c, before, after);
-		String looks = ac.smart.flagged(ac, c, type, punish);
-		if (looks != null) LogFile.write("  " + name + ": " + looks);
-		FlagHistory.looks(ac.uuid(), ac.smart.text());
+		Says looks = ac.smart.flagged(ac, c, type, detail, punish);
+		if (looks != null) LogFile.write("  " + name + ": " + looks.text());
+		FlagHistory.says(ac.uuid(), ac.smart.says());
+		// the player as a whole is what it looked like at its surest, an odd flag after that doesn't take it back
+		FlagHistory.Entry all = FlagHistory.get(ac.uuid());
+		if (all != null && !ac.smart.best().empty()) all.says = ac.smart.best();
 		if (ac.shouldLogContext(c)) LogFile.write(ac.recentPackets());
 		ac.debugLine(label(c, type) + ": " + detail);
 		if (quiet) return false;
@@ -144,28 +147,59 @@ public final class Flags {
 	}
 
 	private static void send(MinecraftServer s, Alert a) {
-		String text = a.player + " failed " + a.name() + (a.count > 1 ? " x" + a.count : "") + " (" + a.detail + ") vl " + fmt(a.vl) + (a.looks == null ? "" : " | " + a.looks);
-		AntiCheat.LOG.info("{}", text);
+		AntiCheat.LOG.info("{}", a.player + " failed " + a.name() + times(a.count) + " (" + a.detail + ") vl " + fmt(a.vl) + (a.looks == null ? "" : " | " + a.looks.text()));
 		if (!AntiCheat.config.alerts) return;
-		MutableComponent msg = Component.literal("[Anti-Cheat] ").withStyle(ChatFormatting.AQUA)
-				.append(Component.literal(a.player).withStyle(ChatFormatting.WHITE))
-				.append(Component.literal(" failed ").withStyle(ChatFormatting.GRAY))
-				.append(Component.literal(a.type).withStyle(ChatFormatting.RED))
-				.append(Component.literal(a.type.equals(a.check.id) ? "" : " (" + a.check.id + ")").withStyle(ChatFormatting.GRAY))
-				.append(Component.literal(a.count > 1 ? " x" + a.count : "").withStyle(ChatFormatting.GRAY))
-				.append(Component.literal(" (" + a.detail + ")").withStyle(ChatFormatting.DARK_GRAY))
-				.append(Component.literal(a.looks == null ? "" : "\n  " + a.looks).withStyle(ChatFormatting.YELLOW))
+		String info = "/anticheat info " + a.player;
+		Component hover = Component.literal(hover(a.looks) + "vl " + fmt(a.vl) + "\nClick for " + info);
+		MutableComponent msg = chat(a.player, a.check, a.type, a.count, a.detail, a.looks)
 				//#if MC >= 1.21.5
-				.withStyle(st -> st.withClickEvent(new ClickEvent.RunCommand("/anticheat info " + a.player))
-						.withHoverEvent(new HoverEvent.ShowText(Component.literal("vl " + fmt(a.vl) + "\nClick for /anticheat info " + a.player))));
+				.withStyle(st -> st.withClickEvent(new ClickEvent.RunCommand(info)).withHoverEvent(new HoverEvent.ShowText(hover)));
 				//#else
-				.withStyle(st -> st.withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/anticheat info " + a.player))
-						.withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal("vl " + fmt(a.vl) + "\nClick for /anticheat info " + a.player))));
+				.withStyle(st -> st.withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, info)).withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, hover)));
 				//#endif
 		for (ServerPlayer p : s.getPlayerList().getPlayers()) {
 			if (!showsFlags(p.getUUID()) || !dev.wardenworks.anticheat.platform.Perms.has(p, ALERTS_PERMISSION)) continue;
 			p.sendSystemMessage(msg);
 		}
+	}
+
+	/**
+	 * What staff see in chat. First who it is and what it looks like, then what they did, then what the check wrote (small
+	 * and gray, for who wants to know). Just the check's line when they heard about it a moment ago.
+	 */
+	static MutableComponent chat(String player, Check c, String type, int count, String detail, @org.jetbrains.annotations.Nullable Says looks) {
+		if (detail.length() > 120) detail = detail.substring(0, 117) + "...";
+		MutableComponent msg = Component.literal("[Anti-Cheat] ").withStyle(ChatFormatting.AQUA).append(Component.literal(player).withStyle(ChatFormatting.WHITE));
+		if (looks == null) {
+			return msg.append(Component.literal(" failed ").withStyle(ChatFormatting.GRAY))
+					.append(Component.literal(type).withStyle(ChatFormatting.RED))
+					.append(Component.literal((type.equals(c.id) ? "" : " (" + c.id + ")") + times(count)).withStyle(ChatFormatting.GRAY))
+					.append(Component.literal(" (" + detail + ")").withStyle(ChatFormatting.DARK_GRAY));
+		}
+		int end = looks.but().indexOf(". ");
+		return msg.append(Component.literal(" " + looks.head()).withStyle(color(looks.sure())))
+				.append(Component.literal(looks.but().isEmpty() ? "" : " " + (end < 0 ? looks.but() : looks.but().substring(0, end + 1))).withStyle(ChatFormatting.GRAY))
+				.append(Component.literal("\n" + looks.did()).withStyle(color(looks.sure())))
+				.append(Component.literal("\n" + label(c, type) + times(count) + ": " + detail).withStyle(ChatFormatting.DARK_GRAY));
+	}
+
+	/** The rest of it, when you point at the line. */
+	static String hover(@org.jetbrains.annotations.Nullable Says looks) {
+		return looks == null ? "" : looks.why() + "\n" + (looks.but().isEmpty() ? "" : looks.but() + "\n") + "\n";
+	}
+
+	/** The surer, the redder. */
+	static ChatFormatting color(int sure) {
+		return switch (sure) {
+			case Says.SURE -> ChatFormatting.RED;
+			case Says.MIGHT -> ChatFormatting.GOLD;
+			case Says.MAYBE -> ChatFormatting.YELLOW;
+			default -> ChatFormatting.GRAY;
+		};
+	}
+
+	private static String times(int count) {
+		return count > 1 ? " x" + count : "";
 	}
 
 	/** Does this player see flags in chat? Only about their own switch, not the permission. */

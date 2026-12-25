@@ -112,6 +112,8 @@ public final class ReplayShow {
 		for (World x : Bukkit.getWorlds()) if (level != null && Impl.level(x) == level) w = x;
 		if (w == null) return "The world that was in isn't loaded.";
 		stop(b);
+		SusWatch.stop(b, "");
+		if (SusWatch.on(b)) return "Try again in a second.";
 		ReplayShow s = new ReplayShow(clip, w, b);
 		b.leaveVehicle();
 		b.closeInventory();
@@ -220,14 +222,17 @@ public final class ReplayShow {
 		v.sendSystemMessage(msg, true);
 	}
 
-	/** A few blocks behind and above them, or closer when there's a wall. */
 	private Location behind(Player b, Replay.Look l) {
-		ServerPlayer v = Perms.handle(b);
-		double yaw = Math.toRadians(l.yaw());
-		Vec3 eye = l.at().add(0, 1.6, 0), at = eye.add(Math.sin(yaw) * 4, 1.5, -Math.cos(yaw) * 4);
+		return behind(world, Perms.handle(b), l.at(), l.yaw());
+	}
+
+	/** A few blocks behind and above someone standing there, or closer when there's a wall. */
+	static Location behind(World world, ServerPlayer v, Vec3 feet, float facing) {
+		double yaw = Math.toRadians(facing);
+		Vec3 eye = feet.add(0, 1.6, 0), at = eye.add(Math.sin(yaw) * 4, 1.5, -Math.cos(yaw) * 4);
 		BlockHitResult hit = Impl.level(world).clip(new ClipContext(eye, at, ClipContext.Block.VISUAL, ClipContext.Fluid.NONE, v));
 		if (hit.getType() != HitResult.Type.MISS) at = eye.add(hit.getLocation().subtract(eye).scale(0.85));
-		return new Location(world, at.x, at.y - 1.62, at.z, Mth.wrapDegrees(l.yaw()), 15);
+		return new Location(world, at.x, at.y - 1.62, at.z, Mth.wrapDegrees(facing), 15);
 	}
 
 	private void show(ServerPlayer v, Part p, @Nullable Replay.Look l) {

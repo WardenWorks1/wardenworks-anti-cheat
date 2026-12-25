@@ -14,6 +14,17 @@ public final class V {
 	public static final boolean LOADED_PACKET = false;
 	//#endif
 
+	/** The server lets it play: its client said it has loaded, or 3 seconds are over. */
+	public static boolean loaded(net.minecraft.server.level.ServerPlayer p) {
+		//#if MC >= 1.21.11
+		return p.connection.hasClientLoaded();
+		//#elif MC >= 1.21.4
+		return p.hasClientLoaded();
+		//#else
+		return true;
+		//#endif
+	}
+
 	/** Like "minecraft:overworld". */
 	public static String id(ResourceKey<?> k) {
 		//#if MC >= 1.21.11

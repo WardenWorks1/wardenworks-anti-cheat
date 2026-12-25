@@ -154,7 +154,7 @@ public final class AntiCheatCommand {
 		}
 		l.put("violations", v.isEmpty() ? "none" : v.toString());
 		var kept = dev.wardenworks.anticheat.core.FlagHistory.get(p.getUUID());
-		if (AntiCheat.config.smart && kept != null && !kept.looks.isEmpty()) l.put("guess", kept.looks);
+		if (AntiCheat.config.smart && kept != null && !kept.says.empty()) l.put("guess", kept.says.text());
 		String m = ac.bed != null ? ac.bed.describe() : ac.movement.describe();
 		if (!m.isEmpty()) l.put("movement", m.replaceFirst("^, ", ""));
 		l.put("log", LogFile.folder());

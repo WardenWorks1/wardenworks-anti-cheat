@@ -113,11 +113,11 @@ public final class BootPlugin extends JavaPlugin {
 			sender.sendMessage("WardenWorks Anti-Cheat isn't running (see the server log).");
 			return true;
 		}
-		return impl.command(sender, args);
+		return impl.command(sender, command.getName(), args);
 	}
 
 	@Override
 	public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
-		return impl == null ? List.of() : impl.complete(sender, args);
+		return impl == null ? List.of() : impl.complete(sender, command.getName(), args);
 	}
 }

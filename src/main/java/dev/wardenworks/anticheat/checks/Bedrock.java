@@ -181,6 +181,8 @@ public final class Bedrock extends Loose {
 			case MULTI, NUKER, SWING, INVENTORY, TIMER -> tells();
 			case BUSY -> tells() && usesTheSame();
 			case BREAK -> (tells() || sorts) && type.equals("Instant Rebreak");
+			// (where it looks is the same everywhere, and this has nothing to fit to a hair)
+			case BOT -> true;
 			// (an older one may not know the menu, so it never opened)
 			case BADPACKETS -> tells() && (type.equals("Action In Menu") ? !otherBlocks : SURE.contains(type));
 			default -> false;
@@ -452,12 +454,13 @@ public final class Bedrock extends Loose {
 		Around s = look(pl, tickFrom, to, n > 1 ? moves.dip(n, pl.getAttributeValue(Attributes.GRAVITY)) : 0);
 		hold(s, part.y, more0);
 		fill(pl, s, d, n);
+		moving();
 		step.gaps = skipped;
 		step.hung = hungThen;
 		stuck(s);
 		String type = moves.step(step);
 		knockStep(part, s);
-		if (type != null && cheated(pl, s, d, to, type)) return true;
+		if (type != null && cheated(pl, s, d, to, type, p.isOnGround())) return true;
 		if (swims(pl, s, part, more0)) return true;
 		if (waterWalk(pl, s, to, more0)) return true;
 		eats(pl, s, part, more0);
@@ -578,7 +581,12 @@ public final class Bedrock extends Loose {
 
 	/** A Java client says where it is every tick it moved, even a hair. No word of it: it stood still, up in the air too. */
 	private void still(ServerPlayer pl) {
-		if (!java || !ticksItself || pos == null || ac.awaitingTeleport() || !ac.clientLoaded || ticks < holdUntil) return;
+		if (!java || !ticksItself || pos == null || ac.awaitingTeleport()) return;
+		if (!ac.clientLoaded) {
+			waits(pl, 0.4);
+			return;
+		}
+		if (ticks < holdUntil) return;
 		String why = unchecked(pl);
 		if (why != null) {
 			if (why.equals("gliding")) glideNow = true;
@@ -601,7 +609,7 @@ public final class Bedrock extends Loose {
 		hold(s, 0, 1);
 		fill(pl, s, Vec3.ZERO, 1);
 		String type = moves.step(step);
-		if (type != null) cheated(pl, s, Vec3.ZERO, pos, type);
+		if (type != null) cheated(pl, s, Vec3.ZERO, pos, type, pl.onGround());
 	}
 
 	/**
@@ -624,17 +632,17 @@ public final class Bedrock extends Loose {
 		return true;
 	}
 
-	/** It did something it can't. Returns true to drop the move (it got set back). */
-	private boolean cheated(ServerPlayer pl, Around s, Vec3 d, Vec3 to, String type) {
-		if (glider(pl) || told(pl, type, to, d)) return false;
-		// Geyser put it back to where it was a moment ago (they don't agree on a block there), and it starts over
-		if (!java && d.y > 0 && d.y < 2.5 && ticks - pulledTick > 100) {
-			for (Vec3 v : trail) {
-				if (v.distanceToSqr(to) > 0.01) continue;
-				pulledTick = ticks;
-				moves.reset(0, 0);
-				return false;
-			}
+	/** It did something it can't. says: it says it's on the ground. Returns true to drop the move (it got set back). */
+	private boolean cheated(ServerPlayer pl, Around s, Vec3 d, Vec3 to, String type, boolean says) {
+		if (glider(pl)) return false;
+		if (told(pl, type, to, d, says)) {
+			// (then that's no landing in mid-air either)
+			s.odd = true;
+			return false;
+		}
+		if (!java && pulled(d, to)) {
+			moves.reset(0, 0);
+			return false;
 		}
 		String[] what = name(type, s, d);
 		moves.forgive();
@@ -643,7 +651,29 @@ public final class Bedrock extends Loose {
 		return back(pl, side ? "speed" : "fly");
 	}
 
-	private long pulledTick = -1000;
+	/** Where the last teleport put it, and how often Geyser put it back there since. */
+	private @Nullable Vec3 lastPut;
+	private int resent;
+	private long pulledTick = -1000, resentTick = -1000;
+
+	/** Did Geyser put it back there? Then it starts over from that spot. */
+	private boolean pulled(Vec3 d, Vec3 to) {
+		// It sends a teleport again and again until it's sure the phone took it, a second later or much later than that. So
+		// someone was back at spawn all of a sudden (Step), or 5 blocks behind (Click TP).
+		if (lastPut != null && resent < 5 && ticks - resentTick > 15 && lastPut.distanceToSqr(to) < 0.02) {
+			resent++;
+			resentTick = ticks;
+			return true;
+		}
+		// or back to where it was a moment ago: they don't agree on a block there
+		if (d.y <= 0 || d.y >= 2.5 || ticks - pulledTick <= 100) return false;
+		for (Vec3 v : trail) {
+			if (v.distanceToSqr(to) > 0.01) continue;
+			pulledTick = ticks;
+			return true;
+		}
+		return false;
+	}
 
 	/** Puts it back on the ground it last stood on. With none near, it goes where it would have fallen to by now. */
 	private boolean back(ServerPlayer pl, String why) {
@@ -713,7 +743,8 @@ public final class Bedrock extends Loose {
 		// (Java goes on right away)
 		holdUntil = ticks + (java ? 15 : 100);
 		hung = true;
-		tookAt = at;
+		tookAt = lastPut = at;
+		resent = 0;
 		start(moves, pl, ours);
 		if (ours) return;
 		safe = setbackTo = null;
@@ -725,7 +756,8 @@ public final class Bedrock extends Loose {
 
 	/** New world or respawn. */
 	public void respawned() {
-		pos = tickFrom = before = safe = setbackTo = ahead = tookAt = null;
+		pos = tickFrom = before = safe = setbackTo = ahead = tookAt = lastPut = null;
+		moving();
 		forgetAnchor();
 		forgetGlide();
 		forgetHold();
@@ -759,8 +791,14 @@ public final class Bedrock extends Loose {
 			fell = 0;
 			return;
 		}
+		if (fell < 1.5) return;
+		// (one that's only there for its own game: it landed on that)
+		if (tell(ac.player(), p.hasPosition() ? new Vec3(p.getX(0), p.getY(0), p.getZ(0)) : pos)) {
+			fell = 0;
+			return;
+		}
 		// nothing but air anywhere near it: the fall goes on
-		if (fell >= 1.5 && flag(Check.GROUND, "No Fall", 1, f("said it was on the ground with nothing under it (%.1f blocks into a fall)", fell))) Priv.setOnGround(p, false);
+		if (flag(Check.GROUND, "No Fall", 1, f("said it was on the ground with nothing under it (%.1f blocks into a fall)", fell))) Priv.setOnGround(p, false);
 	}
 
 	/** Landing stops a fall. One that's still going this fast a tick later never landed. */
@@ -814,9 +852,9 @@ public final class Bedrock extends Loose {
 		return flag(Check.SPEED, "Fast Swim", 1, f("%.2f blocks a tick through water or lava", avg)) && back(pl, "speed");
 	}
 
-	/** Staying right on top of water or lava with nothing to stand on. Bobbing up and down sinks back in all the time. */
+	/** Staying right on top of water or lava with nothing to stand on. Bobbing up and down sinks back in all the time, but bubbles hold it up. */
 	private boolean waterWalk(ServerPlayer pl, Around s, Vec3 at, int n) {
-		boolean on = s.fluid && !s.ground && !pushing && at.y > s.surface - 0.06 && at.y < s.surface + 0.55;
+		boolean on = s.fluid && !s.column && !s.ground && !pushing && at.y > s.surface - 0.06 && at.y < s.surface + 0.55;
 		walked = on ? walked + n : Math.max(0, walked - 3 * n);
 		if (walked < 25) return false;
 		walked = 0;
@@ -1044,7 +1082,7 @@ public final class Bedrock extends Loose {
 			if (quiet >= 16 && flag(Check.FLY, "Elytra Fly", 1, "stopped in mid-air with an elytra for " + quiet + " ticks")) dropElytra(pl);
 			return;
 		}
-		if (!told(pl, "Hover", pos, Vec3.ZERO) && flag(Check.FLY, "Hover", 1, "hung in the air for " + quiet + " ticks")) back(pl, "fly");
+		if (!told(pl, "Hover", pos, Vec3.ZERO, pl.onGround()) && flag(Check.FLY, "Hover", 1, "hung in the air for " + quiet + " ticks")) back(pl, "fly");
 	}
 
 	/** It ran more ticks than time went by. */
@@ -1064,6 +1102,11 @@ public final class Bedrock extends Loose {
 		if (!AntiCheat.config.setbacks || pos == null || ac.awaitingTeleport() || unchecked(pl) != null) return;
 		Vec3 to = trail.size() < 6 ? pos : trail.stream().skip(trail.size() - 6).findFirst().orElse(pos);
 		put(free(pl, to) ? to : pos, "too many ticks");
+	}
+
+	/** Back to that spot, as often as it takes: something walks for it (see Bots). */
+	void hold(ServerPlayer pl, Vec3 to) {
+		if (AntiCheat.config.setbacks && pos != null && !ac.awaitingTeleport() && unchecked(pl) == null) put(to, "bot");
 	}
 
 	// ------------------------------------------------------------ hits, digging and clicking
@@ -1241,8 +1284,9 @@ public final class Bedrock extends Loose {
 				digRate = ac.blocks.rate(b);
 				boolean bad = blockLock.on(ticks);
 				starts.add(b.immutable());
-				// (a fire on the block it digs counts as one more)
-				if (!tells() && (starts.size() >= 4 || starts.size() == 3 && often(THREE, 100, false))) bad |= flag(Check.NUKER, "Nuker", 1, "started breaking " + starts.size() + " blocks in one tick");
+				// (A fire on the block it digs counts as one more. Bedrock can break a block every frame, so there it depends on
+				// where they are, see tooMany)
+				if (!tells() && (java ? starts.size() >= 4 || starts.size() == 3 && often(THREE, 100, false) : starts.size() >= 16)) bad |= flag(Check.NUKER, "Nuker", 1, "started breaking " + starts.size() + " blocks in one tick");
 				if (buried(level, b)) bad |= often(BURIED, 200, false) && flag(Check.WALL, "Ghost Hand", 1, "started breaking a block with other blocks all around it");
 				else if (!touch() && !pl.isPassenger() && !sees(pl, eyes(pl), new AABB(b), b) && often(HIDDEN, 200, false)) bad |= flag(Check.WALL, "Ghost Hand", 1, "started breaking a block behind a wall");
 				aims.add(new Aim(DIG, new AABB(b), eyes(pl), "started breaking a block"));
@@ -1315,14 +1359,10 @@ public final class Bedrock extends Loose {
 		if (aims.isEmpty()) return;
 		List<Aim> l = new ArrayList<>(aims);
 		aims.clear();
+		if (!java && starts.size() >= 3) tooMany(l, touch() || pl.isPassenger());
 		if (pl.isPassenger()) return;
 		for (Aim a : l) {
-			double off = 180;
-			for (int i = 0; i <= 4; i++) {
-				// it may have turned between two ticks and done it halfway
-				Vec3 look = Combat.view(Mth.lerp(i / 4F, lastPitch, pitch), lastYaw + Mth.wrapDegrees(yaw - lastYaw) * i / 4F);
-				for (Vec3 eye : a.eyes) off = Math.min(off, away(eye, look, a.box));
-			}
+			double off = off(a, 4);
 			// On a phone you tap what you hit, and that can be anywhere on the screen, but not behind you. Bedrock also
 			// lets you place in front of the block you stand on without looking at it.
 			double most = a.kind == CLICK && !java ? 125 : touch() ? 95 : a.kind == HIT ? 40 : 50;
@@ -1332,6 +1372,35 @@ public final class Bedrock extends Loose {
 				if (flag(Check.AIM, "Kill Aura", 1, "hit " + detail)) hitLock.add(ticks, Lock.SHORT);
 			} else if (flag(a.kind == DIG ? Check.BREAK : Check.PLACE, a.kind == DIG ? "Nuker" : "Scaffold", 1, detail)) blockLock.add(ticks, Lock.SHORT);
 		}
+	}
+
+	/** How many degrees from where it looked that was. It may have turned between two ticks and done it halfway, so try a few looks. */
+	private double off(Aim a, int looks) {
+		double off = 180;
+		for (int i = 0; i <= looks; i++) {
+			float part = (float) i / looks;
+			Vec3 look = Combat.view(Mth.lerp(part, lastPitch, pitch), lastYaw + Mth.wrapDegrees(yaw - lastYaw) * part);
+			for (Vec3 eye : a.eyes) off = Math.min(off, away(eye, look, a.box));
+		}
+		return off;
+	}
+
+	/**
+	 * With a tool that needs no time for it Bedrock breaks a block every frame, three or more in a tick, and so does everyone who
+	 * holds the button and turns. All of those are right where the view went over then. (From real players: 3 degrees off at
+	 * most.) Nuker takes what's around it. blind: where it looks says nothing, a finger can be anywhere on the screen.
+	 */
+	private void tooMany(List<Aim> l, boolean blind) {
+		int away = 0;
+		double most = 0;
+		if (!blind) for (Aim a : l) {
+			if (a.kind != DIG) continue;
+			double off = off(a, 12);
+			most = Math.max(most, off);
+			if (off > 8) away++;
+		}
+		if (!(blind ? starts.size() >= 6 : away >= 2 || most > 25) || !often(THREE, 100, false)) return;
+		if (flag(Check.NUKER, "Nuker", 1, "started breaking " + starts.size() + " blocks in one tick" + (blind ? "" : ", " + away + " of them away from where it looked"))) blockLock.add(ticks, Lock.SHORT);
 	}
 
 	/** Degrees between where it looks and the nearest part of the box. 0 right next to it. */

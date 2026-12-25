@@ -43,6 +43,8 @@ public final class Config {
 	public int maxPing = 1000;
 	public int maxPacketsPerSecond = 1500;
 	public int tabCompletesPerSecond = 10;
+	public int susRadius = 100;
+	public List<String> susCommands = defaultSusCommands();
 	public List<String> disabledChecks = new ArrayList<>();
 	public List<String> silentChecks = new ArrayList<>();
 	public List<Punish> punish = defaultPunish();
@@ -57,6 +59,13 @@ public final class Config {
 		l.add(new Punish("Pong", 1, "kick {player} Timed out"));
 		l.add(new Punish("Flood", 1, "kick {player} Too many packets"));
 		return l;
+	}
+
+	/** Chat, looking people up and punishing them. Nothing that saves a place or teleports. */
+	static List<String> defaultSusCommands() {
+		return new ArrayList<>(List.of("msg", "tell", "w", "m", "whisper", "r", "reply", "me", "sc", "staffchat", "help", "rules", "list", "anticheat", "report", "reports",
+				"ban", "tempban", "banip", "unban", "kick", "mute", "tempmute", "unmute", "silence", "unsilence", "warn", "unwarn", "warnings", "jail", "unjail", "freeze", "unfreeze",
+				"offend", "unoffend", "history", "alts", "seen", "whois", "staffcheck", "invsee", "esee", "ecsee", "enderchest", "vanish", "v"));
 	}
 
 	private static final Gson GSON = new GsonBuilder().create();
@@ -89,6 +98,10 @@ public final class Config {
 		maxPing = Math.max(200, Math.min(5000, maxPing));
 		maxPacketsPerSecond = Math.max(300, maxPacketsPerSecond);
 		tabCompletesPerSecond = Math.max(2, tabCompletesPerSecond);
+		susRadius = Math.max(10, Math.min(1000, susRadius));
+		if (susCommands == null) susCommands = defaultSusCommands();
+		susCommands.replaceAll(c -> c == null ? "" : c.trim().toLowerCase(java.util.Locale.ROOT).replaceFirst("^/", ""));
+		susCommands.removeIf(String::isEmpty);
 	}
 
 	public boolean on(String check) {
@@ -141,8 +154,9 @@ public final class Config {
 				  "alerts": %s,
 
 				  // Says in plain words what a flag looks like, going by what the player was doing. Like "Pretty sure
-				  // it's Scaffold. They placed 19 blocks in 3 seconds and didn't look at 18 of them." Only changes what
-				  // you read, the same things get caught with it off.
+				  // it's Scaffold. They placed 19 blocks under themselves in 3 seconds and didn't look at 18 of them."
+				  // Point at it in chat and it says why you can't do that by hand. Only changes what you read, the same
+				  // things get caught with it off.
 				  "smart": %s,
 
 				  // Bad movement gets put back to where a normal client would be.
@@ -169,6 +183,15 @@ public final class Config {
 				  // Tab-complete requests per second. Extra ones are quietly ignored.
 				  "tabCompletesPerSecond": %d,
 
+				  // /sus: how many blocks away from a player staff can get while they watch them. Farther
+				  // away they get teleported back to the player.
+				  "susRadius": %d,
+
+				  // Commands staff can use while they watch someone with /sus. No teleports or homes in here,
+				  // or they'd know where that player lives. /gms always works and puts them back where they
+				  // were. Doesn't count for people with the wardenworks.anticheat.admin permission.
+				  "susCommands": %s,
+
 				  // Checks to turn off, like ["Inventory", "Timer"]. Names are in /anticheat checks.
 				  "disabledChecks": %s,
 
@@ -193,7 +216,7 @@ public final class Config {
 				  "statsServerId": %s
 				}
 				""".formatted(enabled, silent, alerts, smart, setbacks, cancelBadHits, checkCreative, bedrock, otherVersions, maxPing, maxPacketsPerSecond,
-				tabCompletesPerSecond, strings(disabledChecks), strings(silentChecks), punishJson(), strings(disabledWorlds),
+				tabCompletesPerSecond, susRadius, strings(susCommands), strings(disabledChecks), strings(silentChecks), punishJson(), strings(disabledWorlds),
 				stats, GSON.toJson(statsUrl), GSON.toJson(statsServerId));
 	}
 }

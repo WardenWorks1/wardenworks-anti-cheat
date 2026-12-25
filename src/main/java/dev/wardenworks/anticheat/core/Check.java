@@ -23,6 +23,8 @@ public enum Check {
 	PLACE("Place", Tier.CERTAIN, 0.2),
 	BREAK("Break", Tier.CERTAIN, 0.2),
 	NUKER("Nuker", Tier.CERTAIN, 0.2),
+	/** Something else plays for them: Baritone, printers, area miners (checks/Bots). */
+	BOT("Bot", Tier.STRONG, 0.02),
 	BADPACKETS("BadPackets", Tier.CERTAIN, 0.02),
 	PONG("Pong", Tier.CERTAIN, 0.02),
 	FLOOD("Flood", Tier.CERTAIN, 0.02),

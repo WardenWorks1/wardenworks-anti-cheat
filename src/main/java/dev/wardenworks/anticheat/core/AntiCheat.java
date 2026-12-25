@@ -37,6 +37,7 @@ public final class AntiCheat {
 		LogFile.start(s.getServerDirectory());
 		FlagHistory.start();
 		Replay.clear();
+		dev.wardenworks.anticheat.cmd.SusWatch.load();
 		LogFile.write("Server started. Anti-Cheat " + version() + (config.silent ? " in silent mode" : ""));
 		try {
 			// looks up the game's private fields now, so one that's missing shows at start and not when someone joins
@@ -49,6 +50,7 @@ public final class AntiCheat {
 	public static void stop() {
 		PISTONS.clear();
 		dev.wardenworks.anticheat.cmd.ReplayShow.stopAll();
+		dev.wardenworks.anticheat.cmd.SusWatch.stopAll();
 		Replay.clear();
 		PLAYERS.clear();
 		LogFile.stop();
@@ -134,8 +136,9 @@ public final class AntiCheat {
 		}
 		Flags.tick(s);
 		FlagHistory.tick();
-		dev.wardenworks.anticheat.cmd.FlaggedMenu.tick();
+		dev.wardenworks.anticheat.cmd.StaffMenu.tick();
 		dev.wardenworks.anticheat.cmd.ReplayShow.tick();
+		dev.wardenworks.anticheat.cmd.SusWatch.tick();
 		if ((serverTicks & 15) == 0) prunePistons();
 		if ((serverTicks & 3) == 0) pruneHarmless();
 		if ((serverTicks & 255) == 0) PLAYERS.keySet().removeIf(c -> !c.isAcceptingMessages() && c.player.isRemoved());

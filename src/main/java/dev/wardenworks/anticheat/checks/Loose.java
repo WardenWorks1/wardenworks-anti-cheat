@@ -103,6 +103,27 @@ abstract class Loose {
 		boolean inside;
 	}
 
+	/** The water (or lava) it was in last: how high that went, where, and when. */
+	private double waterTop;
+	private @Nullable Vec3 waterAt;
+	private long waterTick = -1000;
+
+	/**
+	 * Water that's gone here is still there on its screen for a moment, and it swims on in that. (Climbing out of some that was
+	 * just taken away was Fast Climb.) Only while something there did change, and no higher than it was.
+	 */
+	private void water(Around s, Vec3 at, double low, double high, boolean changed) {
+		boolean late = waterAt != null && ticks - waterTick <= delayTicks() + 10 && Math.hypot(at.x - waterAt.x, at.z - waterAt.z) < 1.5;
+		if (s.fluid && (!late || s.surface >= waterTop)) {
+			waterTop = s.surface;
+			waterAt = at;
+			waterTick = ticks;
+		} else if (late && changed && waterTop > low - 0.55 && waterTop < high + 3) {
+			s.fluid = s.odd = true;
+			s.surface = waterTop;
+		}
+	}
+
 	private final Around around = new Around();
 	private final it.unimi.dsi.fastutil.ints.IntOpenHashSet pushIds = new it.unimi.dsi.fastutil.ints.IntOpenHashSet();
 
@@ -210,7 +231,9 @@ abstract class Loose {
 		AABB feet = new AABB(x0, low - 0.8, z0, x1, high + 0.8, z1), body = new AABB(x0, low - 0.8, z0, x1, high + tall + 0.6, z1);
 		boolean firm = s.ground || s.odd;
 		// blocks that are still on their way there, or that only just changed
-		if (ac.world.changingIn(body) || ac.world.settledIn(body, 5)) {
+		boolean changed = ac.world.changingIn(body) || ac.world.settledIn(body, 5);
+		water(s, b, low, high, changed);
+		if (changed) {
 			s.odd = s.bounce = true;
 			s.clean = s.sure = false;
 			s.slipMax = Math.max(s.slipMax, 0.98);
@@ -220,7 +243,7 @@ abstract class Loose {
 			s.ground = s.shown = true;
 			s.clean = s.sure = false;
 		}
-		if (placedNear(level, low, high, x0, x1, z0, z1) || ownBlocks(feet)) {
+		if (placedNear(level, low, high, x0, x1, z0, z1) || ownBlocks(feet) || onGhost(b)) {
 			s.ground = s.odd = true;
 			s.clean = s.sure = false;
 		}
@@ -281,18 +304,26 @@ abstract class Loose {
 		onSoft = false;
 	}
 
-	/** When it last got told what's under it. */
+	/** When it last got told what's under it, and where that was. */
 	private long toldTick = -1000;
+	private @Nullable Vec3 ghost;
 
 	/**
-	 * It stands still up there like on a block, and we have none. It may still see one that's gone for us, something can take
-	 * a block away without a word to it. So before that counts it gets told once what's there: then a real client falls.
+	 * It stands up there like on a block, or stopped falling like on one, and we have none. It may still see one that's gone for
+	 * us, something can take a block away without a word to it. So before that counts it gets told once what's there: then a real
+	 * client falls. says: it says it's on the ground.
 	 */
-	protected final boolean told(ServerPlayer pl, String type, Vec3 at, Vec3 d) {
-		if (!type.equals("Hover") || d.lengthSqr() > 1e-8 || !pl.onGround() || ticks - toldTick < 200) return false;
+	protected final boolean told(ServerPlayer pl, String type, Vec3 at, Vec3 d, boolean says) {
+		return says && (type.equals("Hover") && Math.abs(d.y) < 0.002 || type.equals("Glide") && d.y < 0) && tell(pl, at);
+	}
+
+	/** Tells it what's there. False when it knows already, or when no block ends at that height. */
+	protected final boolean tell(ServerPlayer pl, Vec3 at) {
+		if (ticks - toldTick < 200) return false;
 		double sixteenths = at.y * 16;
-		if (Math.abs(sixteenths - Math.rint(sixteenths)) > 0.02) return false;
+		if (Math.abs(sixteenths - Math.rint(sixteenths)) > 0.005) return false;
 		toldTick = ticks;
+		ghost = at;
 		ServerLevel level = V.level(pl);
 		for (BlockPos b : BlockPos.betweenClosed(BlockPos.containing(at.x - 0.3, at.y - 0.6, at.z - 0.3), BlockPos.containing(at.x + 0.3, at.y - 0.01, at.z + 0.3)))
 			if (level.isLoaded(b)) ac.conn.send(new ClientboundBlockUpdatePacket(level, b.immutable()));
@@ -300,6 +331,11 @@ abstract class Loose {
 		moves.forgive();
 		forgetHold();
 		return true;
+	}
+
+	/** It takes a moment until it hears that there's no block, and walks around on it until then. */
+	private boolean onGhost(Vec3 at) {
+		return ghost != null && ticks - toldTick <= delayTicks() + 5 && at.y > ghost.y - 0.1 && at.y < ghost.y + 1.3 && Math.hypot(at.x - ghost.x, at.z - ghost.z) < 3;
 	}
 
 	/** Blocks there that it only just changed itself, or that the server turned down. */
@@ -636,6 +672,23 @@ abstract class Loose {
 	/** One of its ticks came in while nobody checks it. */
 	protected final void tickSeen(long arrival) {
 		airClock.seen(arrival);
+	}
+
+	/** How fast the ones next to it may have pushed it by now. */
+	private double pushed;
+
+	/**
+	 * Its game waits for the world: it stands still, but whoever is in the same spot goes on pushing it, and all of that comes
+	 * out in its first tick. (0.6 blocks in one go, after a second in the same spot as someone else at spawn.)
+	 */
+	protected final void waits(ServerPlayer pl, double least) {
+		pushed = Math.min(2.5, pushed + 0.055 * look(pl, pos, pos).pushers);
+		moves.reset(0, Math.max(least, pushed));
+	}
+
+	/** It moves on its own again. */
+	protected final void moving() {
+		pushed = 0;
 	}
 
 	/** The world runs at its normal speed. */

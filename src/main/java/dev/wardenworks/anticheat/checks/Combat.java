@@ -124,6 +124,7 @@ public final class Combat {
 	public boolean interact(net.minecraft.network.protocol.Packet<?> p) {
 		boolean attack = isAttack(p);
 		AcPlayer.Group g = ac.group;
+		ac.acts();
 		if (!attack) return ac.blocks.useOrder("clicking an entity") || ac.outOfOrder("entity click") || ac.inMenu("clicked an entity");
 		// moves before a hit in the same tick: a fake little hop to make the server think it's falling (crits)
 		if (ac.keyAction("hitting") || ac.outOfOrder(g.moves >= 2 ? ("Extra Move".equals(ac.extraMoveName()) ? "Criticals" : ac.extraMoveName()) : g.moves == 1 ? "Kill Aura" : "Packet Order", "hit") || ac.inMenu("hit something")) return true;
@@ -225,7 +226,7 @@ public final class Combat {
 	}
 
 	private boolean locked() {
-		return lock.on(ac.clientTicks) && AntiCheat.config.cancelBadHits;
+		return (lock.on(ac.clientTicks) || ac.skipsTeleport()) && AntiCheat.config.cancelBadHits;
 	}
 
 	/** A hit already went through that no vanilla client could do: the next ones get cancelled. */
@@ -316,6 +317,17 @@ public final class Combat {
 		return eyes(p, mayBeLow(p) || ac.world.unsureIn(body) || ac.world.settledIn(body) || ac.world.hasGhostIn(body) || ac.world.antiEspFakeIn(body));
 	}
 
+	/**
+	 * This click says its eyes are in the block. Are they? Then the spot it clicked is in there too, a thousandth of the way from
+	 * them. Printers say so about any block. (With some room: we may have it a bit off, and a few shapes stick out.)
+	 */
+	boolean eyesIn(ServerPlayer p, BlockHitResult hit) {
+		Vec3 spot = hit.getLocation();
+		if (!new AABB(hit.getBlockPos()).inflate(0.3).contains(spot)) return false;
+		for (Vec3 e : blockEyes(p)) if (e.distanceToSqr(spot) < 1) return true;
+		return false;
+	}
+
 	private Vec3[] eyes(ServerPlayer p, boolean low) {
 		double[] h = {p.getEyeHeight(Pose.STANDING), p.getEyeHeight(Pose.CROUCHING), p.getEyeHeight(), lastEye, low ? p.getEyeHeight(Pose.SWIMMING) : 0};
 		ArrayList<Vec3> spots = new ArrayList<>(3);
@@ -393,6 +405,7 @@ public final class Combat {
 			double bestEntry = Double.MAX_VALUE;
 			boolean clear = false;
 			boolean aimed = false;
+			hitBlock = null;
 			look: for (Vec3 d : dirs) for (Vec3 eye : h.eyes) {
 				double t = entry(eye, d, h.box.inflate(POS_SLACK + EPS + push), h.range + POS_SLACK + 2 * EPS + push);
 				if (t < 0) continue;
@@ -506,6 +519,7 @@ public final class Combat {
 	 * as in the way when the line goes 0.05 into it.
 	 */
 	private boolean hidden(Vec3[] eyes, AABB box, double range) {
+		hitBlock = null;
 		Vec3 c = box.getCenter();
 		for (Vec3 eye : eyes) {
 			if (box.contains(eye)) return false;
@@ -519,7 +533,8 @@ public final class Combat {
 						if (reaches(eye, pt, box, range)) return false;
 					}
 		}
-		return true;
+		// (with none in the way it's only too far)
+		return hitBlock != null;
 	}
 
 	/** The line from the eye toward a point in the box gets into the box within range, with no block in the way. */

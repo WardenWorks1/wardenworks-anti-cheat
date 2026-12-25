@@ -92,6 +92,10 @@ public final class Blocks {
 			default -> {
 			}
 		}
+		if (p.getAction() == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK) {
+			ac.acts();
+			ac.bots.dig(p.getPos(), false);
+		} else if (p.getAction() == ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK) ac.bots.dig(p.getPos(), true);
 		boolean drop = actionChecks(p, refused);
 		// the client changes these blocks itself; marked after the checks, so they don't skip this very click
 		if (p.getAction() == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK
@@ -294,8 +298,10 @@ public final class Blocks {
 
 	/** Returns true to drop the packet. */
 	public boolean useItemOn(ServerboundUseItemOnPacket p) {
-		boolean drop = useItemOnChecks(p);
 		BlockHitResult hit = p.getHitResult();
+		ac.acts();
+		if (ac.player().getItemInHand(p.getHand()).getItem() instanceof net.minecraft.world.item.BlockItem) ac.bots.place(hit);
+		boolean drop = useItemOnChecks(p);
 		ac.world.predicting(hit.getBlockPos().relative(hit.getDirection()), p.getSequence(), 1);
 		ac.world.predicting(hit.getBlockPos(), p.getSequence(), 0);
 		ac.world.changedFrom(hit.getBlockPos(), p.getSequence(), ac.combat.clientSpot());
@@ -341,7 +347,7 @@ public final class Blocks {
 	}
 
 	private boolean locked() {
-		return lock.on(ac.clientTicks);
+		return lock.on(ac.clientTicks) || ac.bots.holds() || ac.skipsTeleport();
 	}
 
 	private void lock() {
@@ -396,7 +402,8 @@ public final class Blocks {
 		double best = Double.MAX_VALUE;
 		for (Vec3 e : eyes) best = Math.min(best, hit != null ? e.distanceTo(hit.getLocation()) : Combat.distance(e, box));
 		if (best > range) return String.format(Locale.ROOT, "%.2f blocks away, max %.2f", best, pl.blockInteractionRange());
-		if (hit != null && hit.isInside()) return null;
+		// (then any side is fine)
+		if (hit != null && hit.isInside() && ac.combat.eyesIn(pl, hit)) return null;
 		// (a block only it has, or Anti-ESP's fake stone: it may be crawling under that while the server has it standing in it)
 		if (ac.world.unsure(pos) || ac.world.hasGhost(pos) || dev.wardenworks.anticheat.world.ClientWorld.antiEspFakesShape(pl, pos)) return null;
 		// The face the ray went into points toward the eye. With the outline's own bounds, so odd shapes are fine.
@@ -784,6 +791,15 @@ public final class Blocks {
 		return st.getBlock() instanceof net.minecraft.world.level.block.ShulkerBoxBlock ? net.minecraft.world.phys.shapes.Shapes.block() : st.getShape(level, pos, ctx);
 	}
 
+	/** Lets the held one go on when there's no look to check it with. */
+	private void release() {
+		if (pending == null) return;
+		Pending h = pending;
+		pending = null;
+		if (locked()) refuse(h.pos, h.seq, null);
+		else breakNow(h);
+	}
+
 	/** Does what vanilla does with a start packet, now that the look checked out. */
 	private void breakNow(Pending h) {
 		ServerPlayer pl = ac.player();
@@ -861,13 +877,9 @@ public final class Blocks {
 			// watching through something else's eyes in spectator. Then we don't know where it looks.
 			if (ac.movement.riding() || !ac.clientLoaded || ac.mightBeSpectator()) {
 				aimed.clear();
-				if (pending != null) breakNow(pending);
-				pending = null;
+				release();
 			} else rotation(ac.movement.lastYaw(), ac.movement.lastPitch(), ac.movement.lastYaw());
-		} else if (pending != null) {
-			breakNow(pending);
-			pending = null;
-		}
+		} else release();
 		checkEyes();
 		haste.tick();
 		fatigue.tick();

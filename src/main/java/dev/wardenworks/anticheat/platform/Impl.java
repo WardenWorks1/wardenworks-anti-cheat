@@ -3,6 +3,8 @@ package dev.wardenworks.anticheat.platform;
 import dev.wardenworks.anticheat.Stats;
 import dev.wardenworks.anticheat.boot.Entry;
 import dev.wardenworks.anticheat.cmd.AntiCheatCommand;
+import dev.wardenworks.anticheat.cmd.SusMenu;
+import dev.wardenworks.anticheat.cmd.SusWatch;
 import dev.wardenworks.anticheat.core.AntiCheat;
 import java.lang.reflect.Method;
 import java.util.List;
@@ -46,6 +48,7 @@ public final class Impl implements Entry, Listener {
 		AntiCheat.start(server);
 		Stats.start(server);
 		Bukkit.getPluginManager().registerEvents(this, plugin);
+		Bukkit.getPluginManager().registerEvents(new SusWatch.Events(), plugin);
 		// the end of each server tick: Paper has an event for it, on Spigot the start of the next tick is close
 		boolean tickEvent;
 		try {
@@ -93,13 +96,13 @@ public final class Impl implements Entry, Listener {
 	}
 
 	@Override
-	public boolean command(CommandSender sender, String[] args) {
-		return AntiCheatCommand.run(sender, args);
+	public boolean command(CommandSender sender, String name, String[] args) {
+		return name.equals("sus") ? SusMenu.run(sender, args) : AntiCheatCommand.run(sender, args);
 	}
 
 	@Override
-	public List<String> complete(CommandSender sender, String[] args) {
-		return AntiCheatCommand.complete(sender, args);
+	public List<String> complete(CommandSender sender, String name, String[] args) {
+		return name.equals("sus") ? SusMenu.complete(sender, args) : AntiCheatCommand.complete(sender, args);
 	}
 
 	/** Puts our hook into every connection that doesn't have it yet (cheap when they all do). */
@@ -135,6 +138,8 @@ public final class Impl implements Entry, Listener {
 	@EventHandler(priority = EventPriority.MONITOR)
 	public void onQuit(PlayerQuitEvent e) {
 		dev.wardenworks.anticheat.cmd.ReplayShow.quit(e.getPlayer());
+		SusWatch.quit(e.getPlayer());
+		SusMenu.quit(e.getPlayer());
 		ServerPlayer p = Perms.handle(e.getPlayer());
 		if (p.connection != null) AntiCheat.leave(p.connection);
 	}

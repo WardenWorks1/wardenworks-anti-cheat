@@ -10,7 +10,8 @@ public interface Entry {
 
 	void disable();
 
-	boolean command(CommandSender sender, String[] args);
+	/** name: which of our commands it is, as in plugin.yml. */
+	boolean command(CommandSender sender, String name, String[] args);
 
-	List<String> complete(CommandSender sender, String[] args);
+	List<String> complete(CommandSender sender, String name, String[] args);
 }

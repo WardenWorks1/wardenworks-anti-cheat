@@ -237,6 +237,12 @@ public final class NetHandler extends ChannelDuplexHandler {
 			return new Packet<?>[] {new ClientboundPingPacket(nextPing(true))};
 		}
 		if (packet instanceof ClientboundKeepAlivePacket k) state.keepAliveSent(k.getId(), pingsOut);
+		// staff watching someone from /sus don't turn gray in the tab list, that would warn every cheater
+		if (packet instanceof ClientboundPlayerInfoUpdatePacket u) {
+			ServerGamePacketListenerImpl l = game();
+			Packet<?>[] as = l == null ? null : dev.wardenworks.anticheat.cmd.SusWatch.tabList(l.player.getUUID(), u);
+			if (as != null) return as;
+		}
 		// An end crystal gets a ping right before and right after it. The one before tells a hit on it that came before
 		// the client could have it (ID predict); the one after usually gets read with it, so a cheat that breaks it the
 		// moment it shows up answers that ping after the hit (see checks/Pvp). A totem pop gets one after it too, for auto

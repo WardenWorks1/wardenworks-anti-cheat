@@ -69,7 +69,7 @@ class Pre {
 		// 26.2 moved the entity types to their own class and put colored items in one set per kind
 		['MC >= 26.2', /\b(?:net\.minecraft\.world\.entity\.)?EntityType\.([A-Z][A-Z_]+)\b/, 'net.minecraft.world.entity.EntityTypes.$1'],
 		['MC >= 26.2', /\bItems\.(LIME|GRAY)_DYE\b/, { m -> "Items.DYE.${m[1].toLowerCase()}()" }],
-		['MC >= 26.2', /\bItems\.GRAY_STAINED_GLASS_PANE\b/, 'Items.STAINED_GLASS_PANE.gray()'],
+		['MC >= 26.2', /\bItems\.(GRAY|BLACK|CYAN)_STAINED_GLASS_PANE\b/, { m -> "Items.STAINED_GLASS_PANE.${m[1].toLowerCase()}()" }],
 	]
 
 	static String process(String text, String mc, String file) {

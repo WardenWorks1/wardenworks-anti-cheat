@@ -582,19 +582,28 @@ public final class Movement {
 		}
 	}
 
+	/**
+	 * It wants to use an item and nothing came of that here: the server turned it down, or one of our checks did. Its own game
+	 * may still go ahead with it, and eating slows it down. (After a crystal flag we didn't let someone eat a golden apple, and
+	 * then they were too slow for us: Movement, Air Stop, Safe Walk.) Only the server ends a use, so that can go on until they
+	 * let go of the key.
+	 */
+	public void useTurnedDown(net.minecraft.world.InteractionHand hand) {
+		ServerPlayer p = ac.player();
+		if (p.isUsingItem()) return;
+		ItemStack held = p.getItemInHand(hand);
+		int length = held.isEmpty() ? 0 : held.getUseDuration(p);
+		if (length <= 0) return;
+		refused = held.copy();
+		refusedHand = hand;
+		refusedUntil = ac.clientTicks + Math.max(length, 200);
+		refusedStamp = -1;
+	}
+
 	/** Vanilla handled an item use: note when the server (and so the client) started using. */
 	public void afterUse(net.minecraft.world.InteractionHand hand) {
 		ServerPlayer p = ac.player();
-		if (!p.isUsingItem()) {
-			ItemStack held = p.getItemInHand(hand);
-			int length = held.isEmpty() ? 0 : held.getUseDuration(p);
-			if (length > 0) {
-				refused = held.copy();
-				refusedHand = hand;
-				refusedUntil = ac.clientTicks + length;
-				refusedStamp = -1;
-			}
-		}
+		useTurnedDown(hand);
 		if (p.isUsingItem() && p.getTicksUsingItem() == 0) {
 			// the client may still get the "not using" from the last use after it started this one
 			staleNotUsing = notUsingStamp >= 0 && ac.lag.confirmed() - notUsingStamp <= 0;
@@ -756,6 +765,18 @@ public final class Movement {
 			near |= box.intersects(x - 1.15, y - 1.15, z - 1.15, x + 2.15, y + 2.15, z + 2.15);
 		}
 		return near;
+	}
+
+	/**
+	 * Is it right on top of a shulker box whose lid is moving? The lid is at another height there than here, but it does stand
+	 * on it. (Ours was closed already, so our copy fell, and the jump they did off theirs was an Air Jump.)
+	 */
+	private boolean onLid(Vec3 at, double w) {
+		for (long[] l : lids) {
+			int x = BlockPos.getX(l[0]), y = BlockPos.getY(l[0]), z = BlockPos.getZ(l[0]);
+			if (at.y > y + 0.99 && at.y < y + 1.52 && at.x + w > x && at.x - w < x + 1 && at.z + w > z && at.z - w < z + 1) return true;
+		}
+		return false;
 	}
 
 	/** How far an opening lid shoves whoever it touches each tick: a tenth of a block and a bit. */
@@ -939,6 +960,24 @@ public final class Movement {
 		punish(back, Vec3.ZERO, sim.position(), "too many ticks", true);
 	}
 
+	/**
+	 * Back to that spot, standing still, as often as it takes: something walks for it (see Bots). False when it can't be done
+	 * from here right now.
+	 */
+	public boolean hold(Vec3 to) {
+		long now = ac.clientTicks;
+		if (!predicting || sim == null || ac.awaitingTeleport() || !usable(to, now, now, sim.position(), SAFE_DIST * 2)) return false;
+		jumpUnsure = true;
+		anchorPos = lastFallPos = setbackTo = to;
+		anchorDelta = lastFallDelta = Vec3.ZERO;
+		anchorTick = lastFallTick = now;
+		anchorUntil = now + REPEAT_TICKS;
+		setback(to, Vec3.ZERO, "bot");
+		sim.setPos(to);
+		sim.setDeltaMovement(Vec3.ZERO);
+		return true;
+	}
+
 	/** Where the last checked tick started. */
 	private @Nullable Vec3 tickStart;
 
@@ -1046,6 +1085,11 @@ public final class Movement {
 		// The new client player starts with full food (and can sprint) until the server sends the real food again.
 		// Without this, a hungry player who sprinted right after changing worlds got flagged for Keep Sprint.
 		food.sent(20, ac.lag.stamp());
+	}
+
+	/** Does it say it's on the ground? Without a packet that's still what it said last. */
+	public boolean saysGround() {
+		return saysGround || !saysAir && ac.player().onGround();
 	}
 
 	/** The spot of the client's last movement packet, whether the server took it or not. */
@@ -2120,7 +2164,7 @@ public final class Movement {
 		boolean under = saysGround && (!sim.level().noCollision(sim, sim.getBoundingBox().move(0, -0.01, 0))
 				|| ac.world.unsureForSim(sim.getBoundingBox().move(0, -0.5, 0)) || ac.world.antiEspFakeIn(sim.getBoundingBox().move(0, -0.5, 0))
 				// (a 3x3 pickaxe takes the block below a few ticks later, right as it lands there: it fell on as if it never had)
-				|| onJustGone(target, sim.getBbWidth() / 2 + 0.01));
+				|| onJustGone(target, sim.getBbWidth() / 2 + 0.01) || onLid(target, sim.getBbWidth() / 2));
 		if (under && !sim.onGround()) {
 			sim.setOnGround(true);
 			Vec3 w = sim.getDeltaMovement();

@@ -271,7 +271,8 @@ public final class Pvp {
 			bad = "clicked a block right after " + entityName + " in the same tick";
 			if (kind == null) kind = crystalBox != null ? "Auto Crystal" : "Multitask";
 		} else if (block != null && !same(block, hit)) {
-			bad = "clicked two different blocks in one tick (" + block.getBlockPos().toShortString() + ", " + hit.getBlockPos().toShortString() + ")";
+			bad = block.getBlockPos().equals(hit.getBlockPos()) ? "clicked two spots on the same block in one tick (" + hit.getBlockPos().toShortString() + ")"
+					: "clicked two different blocks in one tick (" + block.getBlockPos().toShortString() + ", " + hit.getBlockPos().toShortString() + ")";
 			if (kind == null) kind = blockAnchor ? "Anchor Macro" : "Multi Place";
 		}
 		if (block == null) {

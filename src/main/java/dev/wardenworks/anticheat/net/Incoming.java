@@ -39,8 +39,8 @@ public final class Incoming {
 	public static boolean before(ServerGamePacketListenerImpl l, Packet<?> packet) {
 		AcPlayer ac = AntiCheat.of(l);
 		try {
-			// clicks in /anticheat flagged from a spectator, which vanilla would drop
-			if (packet instanceof ServerboundContainerClickPacket c && dev.wardenworks.anticheat.cmd.FlaggedMenu.spectatorClick(l.player, c)) return true;
+			// clicks in our menus from a spectator, which vanilla would drop
+			if (packet instanceof ServerboundContainerClickPacket c && dev.wardenworks.anticheat.cmd.StaffMenu.spectatorClick(l.player, c)) return true;
 			if (!AntiCheat.config.enabled) {
 				// keep the ping bookkeeping right so turning it back on works
 				if (packet instanceof ServerboundPongPacket p) ac.pong(p);
@@ -88,7 +88,11 @@ public final class Incoming {
 					boolean dropped = ac.blocks.useItemOn(p) || refused;
 					yield ac.pvp.useItemOn(p, dropped) || dropped;
 				}
-				case ServerboundUseItemPacket p -> ac.blocks.useItem(p) || ac.pvp.useItem(p);
+				case ServerboundUseItemPacket p -> {
+					boolean dropped = ac.blocks.useItem(p) || ac.pvp.useItem(p);
+					if (dropped) ac.movement.useTurnedDown(p.getHand());
+					yield dropped;
+				}
 				case ServerboundSetCarriedItemPacket p -> ac.carriedItem(p.getSlot());
 				case ServerboundContainerClickPacket p -> ac.invMove.click(p);
 				case net.minecraft.network.protocol.game.ServerboundContainerClosePacket p -> {
